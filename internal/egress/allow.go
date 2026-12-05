@@ -82,6 +82,13 @@ func (p *Policy) Allows(host string, port uint16) bool {
 	return ok
 }
 
+// AllowsPrivate reports whether the box may reach host:port even where the
+// name resolves to a private address: only an entry the user typed says so.
+func (p *Policy) AllowsPrivate(host string, port uint16) bool {
+	r, ok := p.match(host, port)
+	return ok && r.trusted
+}
+
 // match returns the rule that allows host:port. A name matches exact
 // entries and "*.suffix" entries with at least one more label in front;
 // an address matches only an address entry, so a program can't reach a
@@ -113,10 +120,48 @@ func (p *Policy) match(host string, port uint16) (rule, bool) {
 // machine, the LAN, a carrier's shared space or the WSL host's network.
 func Public(a netip.Addr) bool {
 	a = a.Unmap()
-	return a.IsValid() && a.IsGlobalUnicast() && !a.IsPrivate() && !cgnat.Contains(a) && !thisNetwork.Contains(a)
+	if v4, ok := embeddedV4(a); ok {
+		return Public(v4) // NAT64 and 6to4 lead to the IPv4 address inside
+	}
+	if !a.IsValid() || !a.IsGlobalUnicast() || a.IsPrivate() {
+		return false
+	}
+	for _, p := range nonPublic {
+		if p.Contains(a) {
+			return false
+		}
+	}
+	return true
+}
+
+// embeddedV4 returns the IPv4 address carried by a NAT64 (64:ff9b::/96,
+// 64:ff9b:1::/48), 6to4 (2002::/16) or IPv4-compatible (::/96) address.
+func embeddedV4(a netip.Addr) (netip.Addr, bool) {
+	b := a.As16()
+	switch {
+	case !a.Is6():
+		return netip.Addr{}, false
+	case nat64.Contains(a), nat64Local.Contains(a), v4Compatible.Contains(a):
+		return netip.AddrFrom4([4]byte(b[12:16])), true
+	case sixToFour.Contains(a):
+		return netip.AddrFrom4([4]byte(b[2:6])), true
+	}
+	return netip.Addr{}, false
 }
 
 var (
-	cgnat       = netip.MustParsePrefix("100.64.0.0/10")
-	thisNetwork = netip.MustParsePrefix("0.0.0.0/8")
+	// nonPublic are global-unicast ranges that still don't lead to the
+	// internet: a carrier's shared space, "this network", IETF protocol
+	// assignments and the benchmarking range.
+	nonPublic = []netip.Prefix{
+		netip.MustParsePrefix("100.64.0.0/10"),
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("192.0.0.0/24"),
+		netip.MustParsePrefix("198.18.0.0/15"),
+	}
+	nat64      = netip.MustParsePrefix("64:ff9b::/96")
+	nat64Local = netip.MustParsePrefix("64:ff9b:1::/48")
+	sixToFour  = netip.MustParsePrefix("2002::/16")
+	// ::/96, which also holds :: and ::1: they read as 0.0.0.0 and 0.0.0.1.
+	v4Compatible = netip.MustParsePrefix("::/96")
 )

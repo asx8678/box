@@ -29,6 +29,9 @@ type Options struct {
 	Suggested []string  // program folders to offer, unticked ("~/…")
 	EnvHints  []string  // variable names to offer, unticked
 	Blocked   []Blocked // hosts a restricted network blocked lately, to allow with a click
+	// FolderAdds names what this folder allows on top of the profile:
+	// groups and hosts, shown but not edited here.
+	FolderAdds []string
 	// Exists reports whether a profile with this name is already saved.
 	Exists func(name string) bool
 	// CheckPath checks a folder about to be ticked or added: the safety
@@ -40,9 +43,11 @@ type Options struct {
 	Plan func(p profile.Profile, name string) (string, error)
 }
 
-// Blocked is a host the restricted network refused, and why.
+// Blocked is a host the restricted network refused, and why. Group, if
+// set, is one of box's groups that allows it: the click ticks that group.
 type Blocked struct {
-	Host, Reason string
+	Host, Reason      string
+	Group, GroupLabel string
 }
 
 // Result is what the user chose.
@@ -95,6 +100,7 @@ type editor struct {
 	env      []envItem
 	groups   []groupItem // for a restricted network
 	hosts    []string    // custom allowed hosts and IP addresses
+	public   []string    // hosts allowed from the blocked list: no private addresses
 	own      []string    // the program's own servers: always allowed
 	blocked  []Blocked   // lately blocked hosts not yet allowed
 	focus    string
@@ -146,6 +152,7 @@ func newEditor(opts Options) *editor {
 		e.groups = append(e.groups, groupItem{g, slices.Contains(opts.Profile.Allow.Groups, g.ID)})
 	}
 	e.hosts = slices.Clone(opts.Profile.Allow.Hosts)
+	e.public = slices.Clone(opts.Profile.Allow.Public)
 	e.own = profile.OwnHosts(opts.Profile.Program)
 	e.blocked = slices.Clone(opts.Blocked)
 	e.name = textinput.New()
@@ -190,7 +197,7 @@ func (e *editor) build() profile.Profile {
 		}
 	}
 	// Kept whatever the network mode, so switching back loses nothing.
-	p.Allow = profile.Allow{Hosts: append([]string(nil), e.hosts...)}
+	p.Allow = profile.Allow{Hosts: append([]string(nil), e.hosts...), Public: append([]string(nil), e.public...)}
 	for _, g := range e.groups {
 		if g.on {
 			p.Allow.Groups = append(p.Allow.Groups, g.ID)
@@ -291,16 +298,34 @@ func (e *editor) activate(id string) tea.Cmd {
 			e.hosts = slices.Delete(e.hosts, i, i+1)
 			e.focus = "add:host"
 		}
-	case "b":
-		if i < len(e.blocked) {
-			host := e.blocked[i].Host
-			if !slices.Contains(e.hosts, host) {
-				e.hosts = append(e.hosts, host)
-			}
-			e.blocked = slices.Delete(e.blocked, i, i+1)
-			e.setNote(false, "Allowed %s, under Custom.", host)
+	case "u":
+		if i < len(e.public) {
+			e.setNote(false, "Removed %s", e.public[i])
+			e.public = slices.Delete(e.public, i, i+1)
 			e.focus = "add:host"
 		}
+	case "b":
+		if i >= len(e.blocked) {
+			return nil
+		}
+		b := e.blocked[i]
+		// A host one of box's groups covers: tick the group, which also
+		// allows the rest of what it was blocked for.
+		if gi := slices.IndexFunc(e.groups, func(g groupItem) bool { return g.ID == b.Group }); b.Group != "" && gi >= 0 {
+			e.groups[gi].on = true
+			e.blocked = slices.DeleteFunc(e.blocked, func(x Blocked) bool { return x.Group == b.Group })
+			e.setNote(false, "Ticked %s, which allows %s.", e.groups[gi].Label, b.Host)
+			e.focus = fmt.Sprintf("g:%d", gi)
+			return nil
+		}
+		// The name came from the program, so it isn't put under Custom,
+		// whose hosts may lead into the LAN.
+		if !slices.Contains(e.hosts, b.Host) && !slices.Contains(e.public, b.Host) {
+			e.public = append(e.public, b.Host)
+		}
+		e.blocked = slices.Delete(e.blocked, i, i+1)
+		e.setNote(false, "Allowed %s. It can't lead into your own network: for that, type it under Custom.", b.Host)
+		e.focus = "add:host"
 	case "f":
 		if i >= len(e.items) {
 			return nil
@@ -455,6 +480,8 @@ func (e *editor) submitInput() tea.Cmd {
 			e.inputErr = host + " is already listed"
 			return nil
 		}
+		// Typing a host that was allowed with a click makes it a custom one.
+		e.public = slices.DeleteFunc(e.public, func(h string) bool { return h == host })
 		e.hosts = append(e.hosts, host)
 		e.setNote(false, "Added %s to the allowed network.", host)
 	case "env":
@@ -890,10 +917,28 @@ func (e *editor) allowed(inner int) []line {
 		groups = append(groups, []seg{txt(h + " "), e.button(fmt.Sprintf("h:%d:rm", i), "✕", secondary), txt("   ")})
 	}
 	rows("Custom", append(groups, []seg{e.button("add:host", "+ Add custom", secondary)}))
+	if len(e.public) > 0 {
+		var public [][]seg
+		for i, h := range e.public {
+			public = append(public, []seg{styled(stylePlain, h+" "), e.button(fmt.Sprintf("u:%d:rm", i), "✕", secondary), txt("   ")})
+		}
+		rows("Unblocked", public)
+	}
+	if len(e.opts.FolderAdds) > 0 {
+		var adds [][]seg
+		for _, a := range e.opts.FolderAdds {
+			adds = append(adds, []seg{styled(styleDim, a+"   ")})
+		}
+		rows("This folder adds", adds)
+	}
 	if len(e.blocked) > 0 {
 		var blocked [][]seg
 		for i, h := range e.blocked {
-			blocked = append(blocked, []seg{e.button(fmt.Sprintf("b:%d", i), "+ "+h.Host, secondary), txt("  ")})
+			label := "+ " + h.Host
+			if h.Group != "" {
+				label = "+ " + h.GroupLabel + " · " + h.Host
+			}
+			blocked = append(blocked, []seg{e.button(fmt.Sprintf("b:%d", i), label, secondary), txt("  ")})
 		}
 		rows("Blocked lately", blocked)
 	}
@@ -989,10 +1034,18 @@ func (e *editor) describe(id string) string {
 		if i < len(e.hosts) {
 			return "Remove " + e.hosts[i] + " from the allowed network."
 		}
+	case "u":
+		if i < len(e.public) {
+			return "Remove " + e.public[i] + " from the allowed network. It was allowed from the blocked list, so it can't lead into your own network."
+		}
 	case "b":
 		if i < len(e.blocked) {
 			b := e.blocked[i]
-			return prog + " tried to reach " + b.Host + " and box blocked it: " + b.Reason + ". Allow it from now on, under Custom."
+			tried := prog + " tried to reach " + b.Host + " and box blocked it: " + b.Reason + ". "
+			if b.Group != "" {
+				return tried + "It belongs to " + b.GroupLabel + ": this ticks that group."
+			}
+			return tried + "Allow it from now on."
 		}
 	case "f":
 		if i >= len(e.items) {

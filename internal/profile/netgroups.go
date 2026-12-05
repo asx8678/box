@@ -61,9 +61,10 @@ func OwnHosts(program string) []string {
 	return hosts
 }
 
-// AllowSet is one named part of a restricted profile's allowlist. Custom
-// is the profile's own hosts, which the user typed: they may lead into the
-// LAN, where box's lists may not.
+// AllowSet is one named part of a restricted run's allowlist. Custom marks
+// hosts the user typed, in a profile or in a group of their own: they may
+// lead into the LAN, where box's lists and hosts allowed from the list of
+// blocked ones may not.
 type AllowSet struct {
 	Name   string
 	Hosts  []string
@@ -71,7 +72,8 @@ type AllowSet struct {
 }
 
 // Allowed lists everything a restricted profile may reach: the program's
-// own servers, then its groups, then its custom hosts and addresses.
+// own servers, then its groups, then its custom hosts and addresses, then
+// the hosts allowed from the list of blocked ones.
 func (p Profile) Allowed() []AllowSet {
 	var sets []AllowSet
 	if own := OwnHosts(p.Program); len(own) > 0 {
@@ -84,6 +86,9 @@ func (p Profile) Allowed() []AllowSet {
 	}
 	if len(p.Allow.Hosts) > 0 {
 		sets = append(sets, AllowSet{Name: "custom", Hosts: p.Allow.Hosts, Custom: true})
+	}
+	if len(p.Allow.Public) > 0 {
+		sets = append(sets, AllowSet{Name: "unblocked", Hosts: p.Allow.Public})
 	}
 	return sets
 }

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestMatch(t *testing.T) {
@@ -66,6 +67,7 @@ func TestPublic(t *testing.T) {
 // every connection with the address it was asked to dial.
 type harness struct {
 	addr   string
+	next   *Policy // handed to the proxy at its next connection, then cleared
 	events []Event
 	mu     sync.Mutex
 }
@@ -111,6 +113,14 @@ func newHarness(t *testing.T, entries ...Entry) *harness {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { l.Close() })
+	s.Refresh = func() *Policy {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		p := h.next
+		h.next = nil // nil keeps the policy in force
+		return p
+	}
+	s.Hint = func(e Event) string { return "run: box --allow " + e.Host }
 	go s.Serve(l)
 	h.addr = l.Addr().String()
 	return h
@@ -211,5 +221,112 @@ func TestPlainHTTP(t *testing.T) {
 	}
 	if out := get("http://other.com/"); !strings.Contains(out, "403") {
 		t.Errorf("blocked: %q", out)
+	}
+}
+
+func TestPlainHTTPHostHeaderFollowsURL(t *testing.T) {
+	p, _ := NewPolicy([]Entry{{Host: "example.com"}})
+	got := make(chan string, 1)
+	s := &Server{Policy: p,
+		Resolve: func(context.Context, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		},
+		Dial: func(context.Context, netip.AddrPort) (net.Conn, error) {
+			a, b := net.Pipe()
+			go func() {
+				defer b.Close()
+				if req, err := http.ReadRequest(bufio.NewReader(b)); err == nil {
+					got <- req.Host
+					io.WriteString(b, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+				}
+			}()
+			return a, nil
+		}}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go s.Serve(l)
+	c, err := net.Dial("tcp", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	io.WriteString(c, "GET http://example.com/ HTTP/1.1\r\nHost: other.com\r\n\r\n")
+	io.ReadAll(c)
+	if h := <-got; h != "example.com" {
+		t.Errorf("far end got Host %q, want example.com", h)
+	}
+}
+
+func TestPublicEmbeddedV4(t *testing.T) {
+	for s, want := range map[string]bool{
+		"64:ff9b::c0a8:101": false, "64:ff9b::5db8:d822": true, // NAT64 of 192.168.1.1 / 93.184.216.34
+		"64:ff9b:1::a00:1": false,
+		"2002:c0a8:101::1": false, "2002:5db8:d822::1": true, // 6to4
+		"::192.168.1.1": false, "::93.184.216.34": true, // IPv4-compatible
+		"198.18.0.1": false, "198.19.255.1": false, "192.0.0.1": false,
+	} {
+		if got := Public(netip.MustParseAddr(s)); got != want {
+			t.Errorf("%s: %v, want %v", s, got, want)
+		}
+	}
+}
+
+func TestIdleClientTimesOut(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go (&Server{Policy: &Policy{}, HandshakeTimeout: 100 * time.Millisecond}).Serve(l)
+	c, err := net.Dial("tcp", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.Write([]byte{5}) // starts SOCKS, then goes quiet
+	c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.ReadAll(c); err != nil {
+		t.Errorf("proxy kept an idle connection open: %v", err)
+	}
+}
+
+// A host allowed while the program runs works at its next try: the proxy
+// asks for the policy before every connection.
+func TestRefreshChangesThePolicyWhileRunning(t *testing.T) {
+	h := newHarness(t, Entry{Host: "example.com"})
+	if out := h.connect(t, "later.example.org:443"); !strings.Contains(out, "403") || !strings.Contains(out, "run: box --allow later.example.org") {
+		t.Fatalf("before it is allowed: %q", out)
+	}
+	p, err := NewPolicy([]Entry{{Host: "later.example.org"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	h.next = p
+	h.mu.Unlock()
+	if out := h.connect(t, "later.example.org:443"); !strings.Contains(out, "200 Connection established") {
+		t.Errorf("after it is allowed: %q", out)
+	}
+	// The new policy replaced the old one, and stays while Refresh says nil.
+	if out := h.connect(t, "example.com:443"); !strings.Contains(out, "403") {
+		t.Errorf("a host no longer listed: %q", out)
+	}
+	if out := h.connect(t, "later.example.org:443"); !strings.Contains(out, "200") {
+		t.Errorf("the policy didn't stay: %q", out)
+	}
+}
+
+func TestAllowsPrivateOnlyForTypedEntries(t *testing.T) {
+	p, err := NewPolicy([]Entry{{Host: "clicked.example.com"}, {Host: "typed.example.com", Trusted: true}, {Host: "10.0.0.5"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for host, want := range map[string]bool{"clicked.example.com": false, "typed.example.com": true, "10.0.0.5": true, "other.example.com": false} {
+		if got := p.AllowsPrivate(host, 443); got != want {
+			t.Errorf("%s: %v, want %v", host, got, want)
+		}
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -33,6 +34,127 @@ func egressSocket(h host.Host) string {
 	return filepath.Join(dir, fmt.Sprintf("egress-%d.sock", os.Getpid()))
 }
 
+// entries turns the allowed sets into the proxy's entries. Only what the
+// user typed may lead into a private network.
+func entries(sets []profile.AllowSet) []egress.Entry {
+	var out []egress.Entry
+	for _, set := range sets {
+		for _, h := range set.Hosts {
+			out = append(out, egress.Entry{Host: h, Trusted: set.Custom})
+		}
+	}
+	return out
+}
+
+// entryFor writes host and port the way an allowed entry does: the port
+// only when it isn't 80 or 443, which an entry without one covers.
+func entryFor(host string, port uint16) string {
+	if port == 80 || port == 443 {
+		return host
+	}
+	return net.JoinHostPort(host, strconv.Itoa(int(port)))
+}
+
+// logTarget reads a "host:port" from the log: the host in lower case, and
+// the pair as an allowed entry. ok is false for what box couldn't allow,
+// such as a name the program made up with odd characters in it.
+func logTarget(target string) (host string, port uint16, entry string, ok bool) {
+	h, portStr, err := net.SplitHostPort(target)
+	n, perr := strconv.ParseUint(portStr, 10, 16)
+	if err != nil || perr != nil || n == 0 {
+		return "", 0, "", false
+	}
+	host, port = strings.TrimSuffix(strings.ToLower(h), "."), uint16(n)
+	entry = entryFor(host, port)
+	return host, port, entry, profile.CheckHost(entry) == nil
+}
+
+// wildcardFor offers "*.domain" for a host name with a label to spare, as
+// an entry for port. It offers nothing for an address, for a bare domain,
+// or where the domain looks like a shared suffix such as co.uk, which
+// would allow everyone's sites.
+func wildcardFor(host string, port uint16) string {
+	if _, err := netip.ParseAddr(host); err == nil {
+		return ""
+	}
+	_, domain, ok := strings.Cut(host, ".")
+	labels := strings.Split(domain, ".")
+	if !ok || len(labels) < 2 || len(labels) == 2 && len(labels[0]) <= 3 && len(labels[1]) == 2 {
+		return ""
+	}
+	entry := entryFor("*."+domain, port)
+	if profile.CheckHost(entry) != nil {
+		return ""
+	}
+	return entry
+}
+
+// mutePolicy matches the hosts the user no longer wants reported; nil when
+// there are none.
+func mutePolicy(shared *profile.Network) *egress.Policy {
+	if shared == nil || len(shared.Mute) == 0 {
+		return nil
+	}
+	var es []egress.Entry
+	for _, h := range shared.Mute {
+		es = append(es, egress.Entry{Host: h})
+	}
+	p, err := egress.NewPolicy(es)
+	if err != nil {
+		return nil
+	}
+	return p
+}
+
+func muted(mute *egress.Policy, host string, port uint16) bool {
+	return mute != nil && mute.Allows(host, port)
+}
+
+// groupIndex answers which group would allow a host.
+type groupIndex []struct {
+	group  profile.NetGroup
+	policy *egress.Policy
+}
+
+func indexGroups(groups []profile.NetGroup) groupIndex {
+	var idx groupIndex
+	for _, g := range groups {
+		var es []egress.Entry
+		for _, h := range g.Hosts {
+			es = append(es, egress.Entry{Host: h})
+		}
+		if p, err := egress.NewPolicy(es); err == nil {
+			idx = append(idx, struct {
+				group  profile.NetGroup
+				policy *egress.Policy
+			}{g, p})
+		}
+	}
+	return idx
+}
+
+// find returns the first group, not among on, that allows host:port; its
+// ID is "" when there is none.
+func (idx groupIndex) find(on []string, host string, port uint16) profile.NetGroup {
+	for _, g := range idx {
+		if !slices.Contains(on, g.group.ID) && g.policy.Allows(host, port) {
+			return g.group
+		}
+	}
+	return profile.NetGroup{}
+}
+
+// folderAdds names what the folders at and above wd allow on top of a
+// profile, for the editor to show.
+func folderAdds(shared *profile.Network, wd string) []string {
+	var adds []string
+	for _, key := range shared.Over(wd) {
+		adds = append(adds, shared.Folder[key].Groups...)
+		adds = append(adds, shared.Folder[key].Hosts...)
+	}
+	return adds
+}
+
 // proxied runs a restricted plan: box's proxy on the socket, bwrap as a
 // child, then a word about anything the proxy blocked.
 func (r *runner) proxied(plan *sandbox.Plan, name string, stderr io.Writer) (int, error) {
@@ -53,27 +175,85 @@ func (r *runner) proxied(plan *sandbox.Plan, name string, stderr io.Writer) (int
 	defer os.Remove(r.egress)
 	defer l.Close()
 
-	var entries []egress.Entry
-	for _, set := range plan.Allowed {
-		for _, h := range set.Hosts {
-			entries = append(entries, egress.Entry{Host: h, Trusted: set.Custom})
-		}
-	}
-	policy, err := egress.NewPolicy(entries)
+	policy, err := egress.NewPolicy(entries(plan.Allowed))
 	if err != nil {
 		return ExitBox, err
 	}
-	nl := openNetLog(r.dirs, r.prog.Name+"/"+name)
+	nl := openNetLog(r.dirs, r.prog.Name+"/"+name, r.wd)
 	defer nl.close()
-	go (&egress.Server{Policy: policy, Log: nl.write}).Serve(l)
+	go (&egress.Server{Policy: policy, Log: nl.write, Refresh: r.refresher(name), Hint: r.hint}).Serve(l)
 
 	code, err := sandbox.Spawn(r.probe.Bwrap, plan)
-	if b := nl.blockedSummary(); b != "" {
+	// Read again: a host may have been muted while the program ran.
+	shared, _ := profile.LoadNetwork(r.h, r.dirs)
+	if b := nl.blockedSummary(mutePolicy(shared)); b != "" {
 		fmt.Fprintf(stderr, "box: the restricted network blocked %s\n"+
-			"     to allow one: box -e %s (or add it under [allow] hosts in %s)\n",
-			b, r.prog.Name, profile.Path(r.dirs, r.prog.Name, name))
+			"     to allow one: box --allow HOST %s   to browse them: box --blocked %s\n", b, r.prog.Name, r.prog.Name)
 	}
 	return code, err
+}
+
+// stamp is what box compares to see that a file changed.
+type stamp struct {
+	size, mod int64
+	there     bool
+}
+
+func stamps(paths [3]string) (out [3]stamp) {
+	for i, p := range paths {
+		if fi, err := os.Stat(p); err == nil {
+			out[i] = stamp{fi.Size(), fi.ModTime().UnixNano(), true}
+		}
+	}
+	return out
+}
+
+// refresher is the proxy's Refresh for a run of profile name: a new policy
+// when the profile or the shared network files changed since it last
+// looked, so that a host allowed while the program runs works at its next
+// try. Those files are in box's config folder, which the box can't see, so
+// the program can't change them. A file that can't be read, or holds a
+// mistake, keeps the policy the run has. Only the allowed list follows the
+// files: a change of the network mode needs a new run.
+func (r *runner) refresher(name string) func() *egress.Policy {
+	paths := [3]string{profile.Path(r.dirs, r.prog.Name, name), profile.NetworkPath(r.dirs), profile.NetworkFoldersPath(r.dirs)}
+	var mu sync.Mutex
+	last := stamps(paths)
+	return func() *egress.Policy {
+		mu.Lock()
+		defer mu.Unlock()
+		now := stamps(paths)
+		if now == last {
+			return nil
+		}
+		last = now
+		p, err := profile.Load(paths[0], r.prog.Name)
+		if err != nil {
+			return nil
+		}
+		shared, err := profile.LoadNetwork(r.h, r.dirs)
+		if err != nil {
+			return nil
+		}
+		policy, err := egress.NewPolicy(entries(shared.Allowed(p, r.wd)))
+		if err != nil {
+			return nil
+		}
+		return policy
+	}
+}
+
+// hint tells a program's HTTP client how the user can allow what was
+// blocked: the program often shows it, or an agent passes it on.
+func (r *runner) hint(e egress.Event) string {
+	_, _, entry, ok := logTarget(net.JoinHostPort(e.Host, strconv.Itoa(int(e.Port))))
+	switch {
+	case !ok:
+		return "allow it in the profile"
+	case strings.Contains(e.Reason, "private"):
+		return "to allow a host in a private network, type it under Custom: box -e " + r.prog.Name
+	}
+	return fmt.Sprintf("to allow it, run outside the box: box --allow %s %s", entry, r.prog.Name)
 }
 
 // netLog appends every connection the proxy decided to net.log in box's
@@ -81,25 +261,46 @@ func (r *runner) proxied(plan *sandbox.Plan, name string, stderr io.Writer) (int
 type netLog struct {
 	mu      sync.Mutex
 	f       *os.File
+	path    string
+	size    int64 // of the file, as far as this run knows
 	who     string
+	folder  string // the folder the program runs in
 	blocked map[string]int
+	others  int // blocked connections to targets beyond blockedMax
 }
 
-const netLogMax = 1 << 20 // then it moves to net.log.1, replacing the older one
+const (
+	netLogMax = 1 << 20 // then it moves to net.log.1, replacing the older one
+	// blockedMax is how many blocked targets one run remembers by name. The
+	// program picks the names, so without a limit it could fill box's memory.
+	blockedMax = 1000
+)
 
 func netLogPath(d profile.Dirs) string { return filepath.Join(d.State, "net.log") }
 
-func openNetLog(d profile.Dirs, who string) *netLog {
-	l := &netLog{who: who, blocked: map[string]int{}}
-	path := netLogPath(d)
-	if fi, err := os.Stat(path); err == nil && fi.Size() > netLogMax {
-		os.Rename(path, path+".1")
-	}
+func openNetLog(d profile.Dirs, who, folder string) *netLog {
+	l := &netLog{who: who, folder: folder, path: netLogPath(d), blocked: map[string]int{}}
 	if os.MkdirAll(d.State, 0o700) == nil {
-		// A log: box runs without it if it can't be written.
-		l.f, _ = os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+		l.open()
 	}
 	return l
+}
+
+// open opens the log for appending, first moving a full one aside. A log:
+// box runs without it if it can't be written.
+func (l *netLog) open() {
+	if fi, err := os.Stat(l.path); err == nil && fi.Size() > netLogMax {
+		os.Rename(l.path, l.path+".1")
+	}
+	l.f, l.size = nil, 0
+	f, err := os.OpenFile(l.path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+	if err != nil {
+		return
+	}
+	if fi, err := f.Stat(); err == nil {
+		l.size = fi.Size()
+	}
+	l.f = f
 }
 
 func (l *netLog) write(e egress.Event) {
@@ -112,31 +313,50 @@ func (l *netLog) write(e egress.Event) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if !e.Allowed {
-		l.blocked[target]++
+		if _, known := l.blocked[target]; known || len(l.blocked) < blockedMax {
+			l.blocked[target]++
+		} else {
+			l.others++
+		}
 	}
 	if l.f != nil {
-		fmt.Fprintf(l.f, "%s\t%s\t%s\t%s\t%s\n", time.Now().UTC().Format(time.RFC3339), l.who, verdict, target, tui.Printable(e.Reason))
+		// The folder is last: lines from before box logged it have none.
+		n, _ := fmt.Fprintf(l.f, "%s\t%s\t%s\t%s\t%s\t%s\n", time.Now().UTC().Format(time.RFC3339), l.who, verdict, target,
+			tui.Printable(e.Reason), tui.Printable(l.folder))
+		// A long run rotates the log too, so the program can't fill the disk.
+		if l.size += int64(n); l.size > netLogMax {
+			l.f.Close()
+			l.open()
+		}
 	}
 }
 
 // blockedSummary names what was blocked, the most often first: "3
-// connections: a.example.com:443 (2), b.example.com:443".
-func (l *netLog) blockedSummary() string {
+// connections: a.example.com:443 (2), b.example.com:443". Hosts that mute
+// matches are left out.
+func (l *netLog) blockedSummary(mute *egress.Policy) string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.blocked) == 0 {
-		return ""
-	}
 	var targets []string
-	total := 0
+	total := l.others
 	for t, n := range l.blocked {
+		if host, port, _, ok := logTarget(t); ok && muted(mute, host, port) {
+			continue
+		}
 		targets, total = append(targets, t), total+n
+	}
+	if len(targets) == 0 {
+		return ""
 	}
 	slices.SortFunc(targets, func(a, b string) int { return cmp.Or(l.blocked[b]-l.blocked[a], strings.Compare(a, b)) })
 	var parts []string
 	for i, t := range targets {
 		if i == 5 {
-			parts = append(parts, fmt.Sprintf("and %d more", len(targets)-5))
+			more := strconv.Itoa(len(targets) - 5)
+			if l.others > 0 {
+				more = "over " + more
+			}
+			parts = append(parts, "and "+more+" more")
 			break
 		}
 		if n := l.blocked[t]; n > 1 {
@@ -157,9 +377,10 @@ func (l *netLog) close() {
 	}
 }
 
-// logLine is one line of net.log.
+// logLine is one line of net.log. folder is "" in lines written before
+// box logged it.
 type logLine struct {
-	time, who, verdict, target, reason string
+	time, who, verdict, target, reason, folder string
 }
 
 func readNetLog(d profile.Dirs) []logLine {
@@ -171,31 +392,32 @@ func readNetLog(d profile.Dirs) []logLine {
 		}
 		sc := bufio.NewScanner(bytes.NewReader(data))
 		for sc.Scan() {
-			f := strings.SplitN(sc.Text(), "\t", 5)
-			if len(f) == 5 {
-				lines = append(lines, logLine{f[0], f[1], f[2], f[3], f[4]})
+			f := strings.SplitN(sc.Text(), "\t", 6)
+			if len(f) < 5 {
+				continue
 			}
+			l := logLine{time: f[0], who: f[1], verdict: f[2], target: f[3], reason: f[4]}
+			if len(f) == 6 {
+				l.folder = f[5]
+			}
+			lines = append(lines, l)
 		}
 	}
 	return lines
 }
 
 // recentlyBlocked lists, newest first, what program's runs had blocked and
-// p still doesn't allow, as entries for allow.hosts: the port only when it
-// isn't 80 or 443. A name blocked for resolving into a private network
-// isn't offered: one click would let it lead into the LAN, so that takes
-// typing it under Custom.
-func recentlyBlocked(d profile.Dirs, program string, p profile.Profile) []tui.Blocked {
-	var entries []egress.Entry
-	for _, set := range p.Allowed() {
-		for _, h := range set.Hosts {
-			entries = append(entries, egress.Entry{Host: h})
-		}
-	}
-	policy, err := egress.NewPolicy(entries)
+// p, run in wd, still doesn't allow, as entries for the profile: the port
+// only when it isn't 80 or 443. A host one of box's groups covers names
+// that group, to tick instead. A name blocked for resolving into a private
+// network isn't offered: one click would let it lead into the LAN, so that
+// takes typing it under Custom. Muted hosts aren't offered either.
+func recentlyBlocked(d profile.Dirs, program string, p profile.Profile, shared *profile.Network, wd string) []tui.Blocked {
+	policy, err := egress.NewPolicy(entries(shared.Allowed(p, wd)))
 	if err != nil {
 		return nil
 	}
+	mute, groups := mutePolicy(shared), indexGroups(profile.NetGroups())
 	lines := readNetLog(d)
 	var out []tui.Blocked
 	for i := len(lines) - 1; i >= 0 && len(out) < 8; i-- {
@@ -203,18 +425,16 @@ func recentlyBlocked(d profile.Dirs, program string, p profile.Profile) []tui.Bl
 		if l.verdict != "blocked" || !strings.HasPrefix(l.who, program+"/") || strings.Contains(l.reason, "private") {
 			continue
 		}
-		host, portStr, err := net.SplitHostPort(l.target)
-		port, perr := strconv.Atoi(portStr)
-		if err != nil || perr != nil || policy.Allows(host, uint16(port)) {
+		host, port, entry, ok := logTarget(l.target)
+		if !ok || policy.Allows(host, port) || muted(mute, host, port) ||
+			slices.ContainsFunc(out, func(b tui.Blocked) bool { return b.Host == entry }) {
 			continue
 		}
-		entry := l.target
-		if port == 80 || port == 443 {
-			entry = host
+		b := tui.Blocked{Host: entry, Reason: l.reason}
+		if g := groups.find(p.Allow.Groups, host, port); g.ID != "" {
+			b.Group, b.GroupLabel = g.ID, g.Label
 		}
-		if profile.CheckHost(entry) == nil && !slices.ContainsFunc(out, func(b tui.Blocked) bool { return b.Host == entry }) {
-			out = append(out, tui.Blocked{Host: entry, Reason: l.reason})
-		}
+		out = append(out, b)
 	}
 	return out
 }
@@ -227,7 +447,11 @@ func showNetLog(d profile.Dirs, stdout io.Writer) int {
 		return 0
 	}
 	for _, l := range lines[max(0, len(lines)-50):] {
-		fmt.Fprintf(stdout, "%s  %-24s %-8s %s  %s\n", l.time, l.who, l.verdict, l.target, l.reason)
+		fmt.Fprintf(stdout, "%s  %-24s %-8s %s  %s", l.time, l.who, l.verdict, l.target, l.reason)
+		if l.folder != "" {
+			fmt.Fprintf(stdout, "  %s", l.folder)
+		}
+		fmt.Fprintln(stdout)
 	}
 	return 0
 }

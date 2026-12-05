@@ -2,6 +2,7 @@ package egress
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -32,6 +34,32 @@ type Server struct {
 	Resolve func(ctx context.Context, host string) ([]netip.Addr, error)
 	Dial    func(ctx context.Context, addr netip.AddrPort) (net.Conn, error)
 	Log     func(Event) // may be nil
+	// HandshakeTimeout bounds how long a client may take to say where it
+	// wants to go (30 seconds when zero); an open connection has no limit.
+	HandshakeTimeout time.Duration
+	// Refresh, if set, is asked before every connection whether the
+	// settings changed: it returns the new policy, or nil to keep the
+	// current one. A host allowed while the program runs then works at the
+	// program's next try. It is called from many goroutines.
+	Refresh func() *Policy
+	// Hint says how to allow what e reports as blocked, for the error an
+	// HTTP client is sent; nil gives a general one.
+	Hint func(e Event) string
+
+	current atomic.Pointer[Policy] // the last policy Refresh returned
+}
+
+// policy is the policy in force now.
+func (s *Server) policy() *Policy {
+	if s.Refresh != nil {
+		if p := s.Refresh(); p != nil {
+			s.current.Store(p)
+		}
+	}
+	if p := s.current.Load(); p != nil {
+		return p
+	}
+	return s.Policy
 }
 
 var (
@@ -55,6 +83,9 @@ func (s *Server) Serve(l net.Listener) error {
 
 func (s *Server) handle(c net.Conn) {
 	defer c.Close()
+	// The handshake must finish in time; socks and http clear the deadline
+	// once the connection is open.
+	c.SetDeadline(time.Now().Add(cmp.Or(s.HandshakeTimeout, 30*time.Second)))
 	br := bufio.NewReader(c)
 	first, err := br.Peek(1)
 	if err != nil {
@@ -73,7 +104,7 @@ func (s *Server) handle(c net.Conn) {
 func (s *Server) open(host string, port uint16) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	r, ok := s.Policy.match(host, port)
+	r, ok := s.policy().match(host, port)
 	if !ok {
 		return nil, s.log(host, port, errDenied)
 	}
@@ -192,6 +223,7 @@ func (s *Server) socks(c net.Conn, br *bufio.Reader) {
 		return
 	}
 	defer up.Close()
+	c.SetDeadline(time.Time{})
 	reply(0)
 	splice(c, br, up)
 }
@@ -222,13 +254,18 @@ func (s *Server) http(c net.Conn, br *bufio.Reader) {
 	up, err := s.open(host, uint16(port))
 	switch {
 	case errors.Is(err, errDenied), errors.Is(err, errPrivate):
-		refuse(c, http.StatusForbidden, fmt.Sprintf("box: %s:%d is blocked: %v; allow it in the profile", host, port, err))
+		hint := "allow it in the profile"
+		if s.Hint != nil {
+			hint = s.Hint(Event{Host: host, Port: uint16(port), Reason: err.Error()})
+		}
+		refuse(c, http.StatusForbidden, fmt.Sprintf("box: %s:%d is blocked: %v; %s", host, port, err, hint))
 		return
 	case err != nil:
 		refuse(c, http.StatusBadGateway, fmt.Sprintf("box: %s:%d: %v", host, port, err))
 		return
 	}
 	defer up.Close()
+	c.SetDeadline(time.Time{})
 	if req.Method == http.MethodConnect {
 		io.WriteString(c, "HTTP/1.1 200 Connection established\r\n\r\n")
 		splice(c, br, up)

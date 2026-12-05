@@ -75,7 +75,7 @@ func summary(p profile.Profile, folders int) string {
 	net := "net " + string(p.Network)
 	if p.Network == profile.NetRestricted {
 		allowed := slices.Clone(p.Allow.Groups)
-		if n := len(p.Allow.Hosts); n > 0 {
+		if n := len(p.Allow.Hosts) + len(p.Allow.Public); n > 0 {
 			allowed = append(allowed, fmt.Sprintf("%d custom", n))
 		}
 		if len(allowed) > 0 {

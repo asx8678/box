@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/asx8678/box/internal/profile"
 )
@@ -206,6 +207,59 @@ func TestRestrictedNetwork(t *testing.T) {
 	// The proxy ends with the box and leaves no socket behind.
 	if left, _ := filepath.Glob(filepath.Join(os.TempDir(), fmt.Sprintf("box-%d", os.Getuid()), "*.sock")); len(left) > 0 {
 		t.Errorf("sockets left behind: %v", left)
+	}
+}
+
+// A host allowed while the program runs gets through at the program's next
+// try, without a restart: the proxy follows box's settings. Here it is
+// allowed for the folder, so the profile itself never changes.
+func TestAllowWhileRunning(t *testing.T) {
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("needs curl")
+	}
+	e := setup(t)
+	p := profile.Default("sh")
+	p.Network = profile.NetRestricted
+	e.profile(p)
+	allowed := make(chan string, 1)
+	go func() {
+		time.Sleep(3 * time.Second)
+		cmd := exec.Command(boxBin, "--allow", "example.com", "--here")
+		cmd.Dir = e.proj
+		cmd.Env = []string{"HOME=" + e.home, "PATH=/usr/local/bin:/usr/bin:/bin"}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			out = append(out, " (failed: "+err.Error()+")"...)
+		}
+		allowed <- string(out)
+	}()
+	// Blocked at first, the program keeps trying, as an agent would.
+	script := `n=0
+while [ $n -lt 25 ]; do
+  n=$((n+1))
+  c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 https://example.com)
+  if [ "$c" = 200 ]; then echo "reached it at try $n"; exit 0; fi
+  sleep 1
+done
+exit 1`
+	out, stderr, code := e.run("--no-tui", "sh", "-c", script)
+	if a := <-allowed; !strings.Contains(a, "allowed example.com in ~/code/proj,") {
+		t.Fatalf("box --allow --here: %s", a)
+	}
+	if code != 0 || !strings.Contains(out, "reached it at try") {
+		t.Errorf("the running box didn't pick up the change: exit %d, %q\n%s", code, out, stderr)
+	}
+	// It was refused before it was allowed, and logged with the folder.
+	if !strings.Contains(stderr, "example.com:443") {
+		t.Errorf("the first tries should have been blocked:\n%s", stderr)
+	}
+	log, _ := os.ReadFile(e.dirs.State + "/net.log")
+	if !strings.Contains(string(log), "sh/default\tblocked\texample.com:443\tnot in the allowed network\t"+e.proj) ||
+		!strings.Contains(string(log), "sh/default\tallowed\texample.com:443") {
+		t.Errorf("net.log:\n%s", log)
+	}
+	if saved, err := profile.Load(profile.Path(e.dirs, "sh", "default"), "sh"); err != nil || len(saved.Allow.Public)+len(saved.Allow.Hosts) != 0 {
+		t.Errorf("the profile changed: %+v, %v", saved.Allow, err)
 	}
 }
 

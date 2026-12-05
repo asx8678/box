@@ -68,7 +68,14 @@ func (m *NetMode) UnmarshalTOML(v any) error {
 // of the program's own servers, which are always allowed (see OwnHosts).
 type Allow struct {
 	Groups []string `toml:"groups"` // names from box's list: documentation, services
-	Hosts  []string `toml:"hosts"`  // custom: "host", "*.suffix" or an IP address, optionally ":port"
+	// Hosts are the custom entries the user typed: "host", "*.suffix" or an
+	// IP address, optionally ":port". They may lead into the LAN.
+	Hosts []string `toml:"hosts"`
+	// Public are hosts allowed from the list of blocked ones, with a click
+	// or box --allow, in the same form. Their names came from the program,
+	// not from the user, so unlike Hosts they may not resolve to a private
+	// address.
+	Public []string `toml:"public,omitempty"`
 }
 
 // Workdir is how the folder box runs in is mounted.

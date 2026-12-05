@@ -26,6 +26,8 @@ const ExitBox = 125
 const usage = `usage: box [flags] <program> [program args...]
        box -l | --list
        box -r [-y] <program>
+       box --blocked [--here] [program]
+       box --allow HOST <program> | box --allow HOST --here
        box --doctor | --net-log | --version | -h
 
 Runs <program> inside a bubblewrap sandbox limited to the current folder.
@@ -44,6 +46,14 @@ program untouched.
   -y           with -r: don't ask for confirmation (keeps the private home)
   --doctor     check bubblewrap and this machine, then exit
   --net-log    show what restricted networks allowed and blocked lately
+  --blocked    browse the hosts restricted networks blocked lately, and allow
+               them from the list (--here: only those blocked in this folder)
+  --allow HOST allow HOST on the program's restricted network; with --here
+               instead of a program: in this folder, for every program. A
+               box that is running picks it up at its next try
+  --allow-group NAME
+               the same for a whole group: one of box's, or with --here one
+               of your own from ~/.config/box/network.toml
   --version    print box's version
 
 With no profile yet, an editor opens (mouse or keyboard); with several,
@@ -60,6 +70,8 @@ type options struct {
 	version, help, netLog bool
 	list, reset, yes      bool
 	edit                  bool
+	allow, allowGroup     string
+	blocked, here         bool
 }
 
 func parse(args []string) (options, []string, error) {
@@ -82,8 +94,25 @@ func parse(args []string) (options, []string, error) {
 	fs.BoolVar(&o.reset, "r", false, "")
 	fs.BoolVar(&o.yes, "y", false, "")
 	fs.BoolVar(&o.edit, "e", false, "")
+	fs.StringVar(&o.allow, "allow", "", "")
+	fs.StringVar(&o.allowGroup, "allow-group", "", "")
+	fs.BoolVar(&o.blocked, "blocked", false, "")
+	fs.BoolVar(&o.here, "here", false, "")
 	if err := fs.Parse(args); err != nil {
 		return o, nil, err
+	}
+	allowing := o.allow != "" || o.allowGroup != ""
+	switch {
+	case o.allow != "" && o.allowGroup != "":
+		return o, nil, errors.New("--allow and --allow-group can't be used together")
+	case o.blocked && allowing:
+		return o, nil, errors.New("--blocked can't be combined with --allow or --allow-group")
+	case o.here && !o.blocked && !allowing:
+		return o, nil, errors.New("--here only goes with --allow, --allow-group or --blocked")
+	case (o.blocked || allowing) && (o.newProfile != "" || o.edit || o.reset || o.dryRun || o.net || o.noNet):
+		return o, nil, errors.New("--allow, --allow-group and --blocked can't be combined with -n, -e, -r, --dry-run, --net or --no-net")
+	case o.here && o.profile != "":
+		return o, nil, errors.New("--here is for the folder, whatever the profile: leave -p out")
 	}
 	if o.edit && (o.newProfile != "" || o.noTUI) {
 		return o, nil, errors.New("-e can't be combined with -n or --no-tui")
@@ -138,6 +167,10 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return list(dirs, stdout, stderr)
 	case o.netLog:
 		return showNetLog(dirs, stdout)
+	case o.blocked:
+		return showBlocked(h, dirs, o, rest, stdout, stderr)
+	case o.allow != "" || o.allowGroup != "":
+		return allow(h, dirs, o, rest, stdout, stderr)
 	case o.reset:
 		if len(rest) != 1 {
 			return fail(stderr, errors.New("usage: box -r [-y] <program>"))
@@ -168,6 +201,19 @@ type runner struct {
 	bwrap   string
 	network *bool
 	egress  string // the proxy socket, for a restricted network
+
+	shared     *profile.Network // the user's own groups and what folders allow
+	sharedErr  error
+	sharedRead bool
+}
+
+// sharedNet reads the shared network settings, once.
+func (r *runner) sharedNet() (*profile.Network, error) {
+	if !r.sharedRead {
+		r.shared, r.sharedErr = profile.LoadNetwork(r.h, r.dirs)
+		r.sharedRead = true
+	}
+	return r.shared, r.sharedErr
 }
 
 func run(h host.Host, dirs profile.Dirs, o options, name string, args []string, stdout, stderr io.Writer) (int, error) {
@@ -305,6 +351,15 @@ func (r *runner) plan(p profile.Profile, name string) (*sandbox.Plan, error) {
 			progDirs = append(progDirs, t.Dirs...)
 		}
 	}
+	// Only a restricted network reads the shared settings, so a mistake in
+	// them can't stop a program that doesn't use them.
+	var shared *profile.Network
+	if p.Network == profile.NetRestricted && r.network == nil {
+		var err error
+		if shared, err = r.sharedNet(); err != nil {
+			return nil, err
+		}
+	}
 	return sandbox.Build(r.h, sandbox.Input{
 		Profile:       p,
 		ProfileName:   name,
@@ -320,20 +375,25 @@ func (r *runner) plan(p profile.Profile, name string) (*sandbox.Plan, error) {
 		Arch:          runtime.GOARCH,
 		Self:          r.self,
 		EgressSocket:  r.egress,
+		Shared:        shared,
 	})
 }
 
 // edit opens the profile editor on the selection and returns what was saved.
 func (r *runner) edit(sel selection) (string, profile.Profile, error) {
+	// For display only: a mistake in the shared settings is reported when
+	// the sandbox is planned.
+	shared, _ := r.sharedNet()
 	res, err := tui.Edit(tui.Options{
-		Profile:   sel.profile,
-		Name:      sel.name,
-		New:       sel.isNew,
-		Workdir:   tilde(r.wd, r.dirs.Home),
-		Home:      r.dirs.Home,
-		Suggested: profile.Suggest(r.h, r.dirs.Home, sel.profile),
-		EnvHints:  envHints(r.h),
-		Blocked:   recentlyBlocked(r.dirs, r.prog.Name, sel.profile),
+		Profile:    sel.profile,
+		Name:       sel.name,
+		New:        sel.isNew,
+		Workdir:    tilde(r.wd, r.dirs.Home),
+		Home:       r.dirs.Home,
+		Suggested:  profile.Suggest(r.h, r.dirs.Home, sel.profile),
+		EnvHints:   envHints(r.h),
+		Blocked:    recentlyBlocked(r.dirs, r.prog.Name, sel.profile, shared, r.wd),
+		FolderAdds: folderAdds(shared, r.wd),
 		Exists: func(n string) bool {
 			_, err := os.Lstat(profile.Path(r.dirs, r.prog.Name, n))
 			return err == nil

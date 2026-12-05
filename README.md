@@ -17,7 +17,7 @@ On a terminal, box first prints one line saying what it starts and how, which st
 
 After the editor or the picker it holds that line for about two seconds under "launching kiro-cli in the sandbox", so the hand-over is seen; Ctrl+C during the hold stops box before anything runs. `--no-tui`, or a redirected stderr, keeps box quiet.
 
-> **Status:** milestones 1–6 of [the implementation plan](docs/implementation-plan.md) are written, and the unit tests pass. The end-to-end tests with real bubblewrap (`make test-linux`, also run by CI) haven't run yet; open choices are in [docs/decisions.md](docs/decisions.md).
+> **Status:** milestones 1–6 of [the implementation plan](docs/implementation-plan.md) are written, and the unit tests pass. The end-to-end tests with real bubblewrap (`make test-linux`) run in CI on Ubuntu 24.04 amd64 and arm64 and pass there; the WSL-only vsock test is skipped outside WSL. Open choices are in [docs/decisions.md](docs/decisions.md).
 
 ## Install
 
@@ -45,7 +45,8 @@ Also:
   - `"hooks"`: only `.git/config` and `.git/hooks`, so the program can commit. Profiles from before this setting load as `"hooks"`.
   - `"off"`: nothing.
 
-  Repositories nested in the project (to 4 folders deep) and submodules are protected the same way. One the program creates itself in a subfolder can't be: run git in such a folder only after checking it.
+  Repositories nested in the project (to 4 folders deep) and submodules are protected the same way. One the program creates itself in a subfolder can't be: run git in such a folder only after checking it. In `"hooks"` mode `config.worktree`, `commondir` and the config and hooks of submodules not yet checked out (under `.git/modules`) are protected too. Where a git folder has no `commondir` file, box creates one containing `.` (git's own default) and leaves it there, so the program can't write one that points git at another config.
+- box checks the folders it mounts before bwrap starts. A second box running at the same time in the same read-write project could swap a symlink in that gap, so don't run a box on a project another box is already writing.
 - box refuses read-write access to folders on your `PATH`, shell startup files, `~/.ssh` and box's own settings, and it never mounts Docker or other daemon sockets.
 - box refuses to run a Windows program (`.exe` or anything under `/mnt/c`), because it would run outside Linux.
 
@@ -66,6 +67,11 @@ box's flags go **before** the program name; everything after it goes to the prog
 | `box -e kiro-cli` | Edit the profile that would be used, then run |
 | `box --dry-run kiro-cli` | Print the exact `bwrap` command instead of running it |
 | `box -l` | List programs and their profiles |
+| `box --blocked` | Browse the hosts restricted networks blocked lately, and allow them from the list (`--here`: only those blocked in this folder) |
+| `box --allow HOST kiro-cli` | Allow a host in the program's profile. A box that is running picks it up at its next try |
+| `box --allow HOST --here` | Allow it in this folder, for every program run here |
+| `box --allow-group npm --here` | The same for a whole group: one of box's, or one of your own |
+| `box --net-log` | Show what restricted networks allowed and blocked lately |
 | `box -r kiro-cli` | Delete the program's profiles and folder memory; asks separately about its private home |
 | `box --doctor` | Check bubblewrap, the kernel and WSL |
 
@@ -81,13 +87,54 @@ Profiles are TOML files in `~/.config/box/profiles/<program>/<name>.toml`. That 
 
 Any program starts from the same default: project read-write, network off, nothing else. A profile can also list `tools`, other commands the program runs (such as `kiro-cli`, `node` or `uvx` for MCP servers); box mounts their install folders read-only, like the program's own. Program folders are always read-only outside the project, so a boxed program can't rewrite itself or its tools. AppImages are extracted to `/tmp` instead of mounted with FUSE, and snaps are refused, because they can't start inside a sandbox. The editor suggests existing folders named after the program, such as `~/.<name>` and `~/.config/<name>`. Presets pre-fill `kiro-cli`, `kirocrew` and the shells.
 
+## Allowing what a restricted network blocked
+
+After a restricted run, box says what it blocked and names the two commands below.
+
+- `box --blocked` lists the blocked hosts, newest first: how often, by which profile, in which folder and why. On a terminal it is a screen where one key allows the host (`a`), every name under its domain such as `*.example.com` (`w`), or the whole group it belongs to such as npm (`g`). Tab chooses where: in the folder it was blocked in, or in the profile that asked. `m` mutes a host: it stays blocked and is no longer reported. Piped, or with `--no-tui`, the same list is a table.
+- `box --allow HOST <program>` allows one host in the program's profile, and `box --allow HOST --here` in this folder. `--allow-group NAME` does the same for a group.
+- `box -e <program>` offers the same hosts under **Blocked lately**.
+
+A box that is running follows these changes, so the program's next try gets through without a restart. Only the allowed list is followed: switching the network off or on needs a new run.
+
+A host allowed from the list of blocked ones, by a key, a click or `--allow`, is kept apart from the hosts you type under Custom (as `public` under `[allow]` in the profile). Its name came from the program, so it may not resolve to a private address. A host that was blocked for resolving into a private network is shown but not allowed that way: to reach a server on your own network, type its name under Custom in `box -e <program>`, or put it in a group of your own.
+
+### Groups of your own, and what a folder allows
+
+Two more files in `~/.config/box/`, which no sandbox can see, add to what restricted profiles allow.
+
+`network.toml` holds named groups of your own. box only reads this file.
+
+```toml
+[[group]]
+id = "company"
+label = "Company"        # optional
+hosts = ["wiki.corp.example", "*.internal.example.com", "registry.example.com:8443"]
+```
+
+A group is off until a folder turns it on. You typed its hosts, so like Custom hosts they may be on your own network.
+
+`network-folders.toml` holds what each folder allows on top of the profile, for every restricted program run in it or below it: groups (box's or your own) and hosts. `box --allow … --here` and `box --blocked` write it. You can edit it too, but box rewrites it whole, so comments in it aren't kept.
+
+```toml
+mute = ["telemetry.example.com"]    # still blocked, no longer reported
+
+[folder."~/code/shop"]
+groups = ["company", "npm"]
+hosts  = ["api.stripe.com"]         # allowed from the blocked list: public addresses only
+```
+
+A setting on `~/code` reaches every project below it. These settings are kept here and not in the project, because a boxed program can write the project and would otherwise allow itself more. A folder is known by its path, so a project that moves needs its entry moved too.
+
+`box --dry-run` shows the whole list a run would get and where each part comes from. A mistake in either file stops restricted runs, with a message naming the file; other runs don't read them.
+
 ## Known limits
 
 - **Network on** means the whole network: the internet, your LAN, the Windows host on WSL and local services.
 - **Network restricted** limits a program to its own servers, plus the documentation sites, package registries (npm, PyPI, crates.io, Go modules, Maven Central) and services (GitHub, AWS, Azure DevOps) you tick, plus the custom domains or IP addresses you add. The box gets no network of its own. Its only way out is a proxy that box runs on the host while the program runs. Programs reach it through the standard proxy variables, which box sets (`HTTPS_PROXY`, `ALL_PROXY`, and `NODE_USE_ENV_PROXY` for Node.js); a program that ignores them gets no network at all.
-  - The proxy checks the host *name*, then resolves it on the host. A name from box's lists that resolves to a private address (your LAN, the WSL host) is refused, so it can't lead into your network; a custom host you typed may, for a company server.
+  - The proxy checks the host *name*, then resolves it on the host. A name from box's lists, or one you allowed from the list of blocked hosts, that resolves to a private address (your LAN, the WSL host) is refused, so it can't lead into your network; a custom host you typed, or one in a group of your own, may, for a company server.
   - TCP only: HTTP/3 falls back to TCP, and git over SSH, UDP and address ranges aren't supported yet.
-  - After the program exits, box says what was blocked. `box -e <program>` then offers each blocked host under **Blocked lately**, to allow with one click; `box --net-log` shows the recent log (in `~/.local/state/box/net.log`).
+  - After the program exits, box says what was blocked; [Allowing what a restricted network blocked](#allowing-what-a-restricted-network-blocked) says how to let it through. `box --net-log` shows the recent log (in `~/.local/state/box/net.log`).
 - **Ctrl+C** can end the whole box, not just the program, when the program isn't a full-screen app: bwrap passes the signal on and then stops the sandbox. Full-screen programs and shells aren't affected. `init = true` under `[sandbox]` in a profile runs the program under box's own small init, which gives it the terminal so Ctrl+C reaches only the program (Ctrl+Z is then ignored).
 - **No GPU** inside the box on WSL.
 - **Terminal injection** is blocked by current kernels, including WSL's. On kernels that still allow it (before Linux 6.2, such as Debian 12) box blocks it with a seccomp filter. On WSL the same filter blocks the VM's sockets to the Windows host (`AF_VSOCK`).

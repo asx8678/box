@@ -137,6 +137,14 @@ func (p Profile) Validate(program string) error {
 		}
 		listed[h] = true
 	}
+	for _, h := range p.Allow.Public {
+		if err := CheckHost(h); err != nil {
+			add("allow.public: %v", err)
+		} else if listed[h] {
+			add("allow.public: %q is listed twice", h)
+		}
+		listed[h] = true
+	}
 
 	for _, t := range p.Tools {
 		if !ValidName(t) {

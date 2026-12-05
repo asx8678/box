@@ -65,6 +65,9 @@ type Input struct {
 	// EgressSocket is the proxy's Unix socket on the host, for a restricted
 	// network; it need not exist yet.
 	EgressSocket string
+	// Shared is what the folder adds to a restricted profile's allowed
+	// network, and the user's own groups; nil for none.
+	Shared *profile.Network
 }
 
 // InitPath is where box's own binary appears inside the sandbox, and
@@ -271,7 +274,7 @@ func Build(h host.Host, in Input) (*Plan, error) {
 		Notes:       b.notes,
 	}
 	if network == profile.NetRestricted {
-		plan.Allowed = p.Allowed()
+		plan.Allowed = in.Shared.Allowed(p, wd)
 	}
 	plan.flags(in, network == profile.NetOn)
 	programEnv := in.ProgramEnv

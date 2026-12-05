@@ -163,3 +163,38 @@ E2E (real bwrap, userns host):
 - **Proxy as a subcommand** (`box --egress-proxy`) so it can be a separate
   audited binary, vs a goroutine in the parent. Goroutine is simpler and keeps
   "one binary".
+
+## 9. Unblocking, groups of your own, and per-folder settings (implemented)
+
+Built on top of sections 2 to 6, in `internal/profile/network.go`,
+`internal/cli/blocked.go` and `internal/tui/browse.go`.
+
+- **The log** (`net.log`) has the folder the program ran in as a sixth field;
+  lines from before have five and still read.
+- **`box --blocked [--here] [program]`** shows one row per host, profile and
+  folder, newest first, leaving out what is allowed or muted by now. Each row
+  can be allowed as it is, as `*.domain`, or through the group that covers it,
+  for the folder or for the profile. `box --allow HOST` and `--allow-group`
+  do the same from the command line.
+- **Two lists of hosts in a profile.** `allow.hosts` are typed by the user and
+  may resolve to private addresses. `allow.public` are hosts allowed from the
+  list of blocked ones: the name came from the program, so they may not. One
+  click used to put a host under `hosts`, which let a name the program chose
+  lead into the LAN once its DNS changed.
+- **`~/.config/box/network.toml`** holds the user's own groups (`[[group]]`
+  with `id`, `label`, `note`, `hosts`). box never writes it. Their hosts are
+  typed, so they are trusted like `allow.hosts`.
+- **`~/.config/box/network-folders.toml`** holds `mute` and, per folder,
+  `groups` and `hosts`, which apply to every restricted program run in that
+  folder or below it. Its hosts are not trusted. It is box's own file, keyed
+  by path, and not a file in the project: the program can write the project.
+  It is separate from `folders.toml` so that folder memory keeps its format.
+- **The effective list** is `Network.Allowed(profile, folder)`: the profile's
+  sets, then each folder's from the outermost in. A profile's `allow.groups`
+  still names box's groups only; the user's are turned on per folder.
+- **A running proxy follows the files.** Before every connection it compares
+  the size and time of the profile and the two files above, and rebuilds the
+  policy when one changed (`egress.Server.Refresh`). A file it can't read
+  keeps the policy in force. Only the list is followed, not the network mode.
+- **Still open:** a deny list that beats every allow; holding a blocked
+  request until the user answers; sharing groups with a team (backlog 74).

@@ -133,6 +133,34 @@ func TestDryRunEndToEnd(t *testing.T) {
 	if out, code = boxRun("-l"); code != 0 || !strings.Contains(out, "net restricted (docs-microsoft, 1 custom)") {
 		t.Errorf("list: exit %d\n%s", code, out)
 	}
+	// What the folder allows, and a host allowed from the command line, are
+	// part of the next plan.
+	if out, code = boxRun("--allow", "api.stripe.com", "--here"); code != 0 || !strings.Contains(out, "allowed api.stripe.com in ~/code/proj,") {
+		t.Fatalf("--allow --here: exit %d\n%s", code, out)
+	}
+	if out, code = boxRun("--allow", "later.example.com", "-p", "web", "sh"); code != 0 || !strings.Contains(out, "sh's profile web") {
+		t.Fatalf("--allow: exit %d\n%s", code, out)
+	}
+	out, code = boxRun("--dry-run", "--no-tui", "-p", "web", "sh")
+	for _, want := range []string{"unblocked: later.example.com", "unblocked for " + proj + ": api.stripe.com"} {
+		if code != 0 || !strings.Contains(out, want) {
+			t.Errorf("dry run after allowing lacks %q: exit %d\n%s", want, code, out)
+		}
+	}
+	if out, code = boxRun("--blocked", "--no-tui"); code != 0 || !strings.Contains(out, "nothing to review") {
+		t.Errorf("--blocked with an empty log: exit %d\n%s", code, out)
+	}
+	// A mistake in the shared settings stops a restricted run, which uses
+	// them, and no other.
+	groups := filepath.Join(home, ".config/box/network.toml")
+	os.WriteFile(groups, []byte("[[group]]\nid = \"npm\"\n"), 0o600)
+	if out, code = boxRun("--dry-run", "--no-tui", "-p", "web", "sh"); code != ExitBox || !strings.Contains(out, "already has a group") {
+		t.Errorf("a broken network.toml: exit %d\n%s", code, out)
+	}
+	if out, code = boxRun("--dry-run", "--no-tui", "--no-net", "-p", "web", "sh"); code != 0 {
+		t.Errorf("a run that doesn't use network.toml: exit %d\n%s", code, out)
+	}
+	os.Remove(groups)
 	if _, code = boxRun("--dry-run", "no-such-program"); code != 127 {
 		t.Errorf("missing program: exit %d, want 127", code)
 	}

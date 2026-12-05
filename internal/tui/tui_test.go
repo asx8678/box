@@ -636,12 +636,17 @@ func TestControlCharactersAreShownEscaped(t *testing.T) {
 func TestAllowABlockedHostWithOneClick(t *testing.T) {
 	e := newTestEditor(t)
 	e.opts.Blocked = nil
-	e.blocked = []Blocked{{"x.example.com", "not in the allowed network"}, {"y.example.com:8443", "not in the allowed network"}}
+	e.blocked = []Blocked{{Host: "x.example.com", Reason: "not in the allowed network"}, {Host: "y.example.com:8443", Reason: "not in the allowed network"}}
 	e.p.Network = profile.NetRestricted
 	e.width, e.height = 100, 60
 	clickOn(t, e, e.hitsFn(), "b:1")
-	if !slices.Contains(e.hosts, "y.example.com:8443") || len(e.blocked) != 1 {
-		t.Errorf("hosts %v, blocked %v", e.hosts, e.blocked)
+	// The name came from the program, so it is kept apart from Custom,
+	// whose hosts may resolve into the LAN.
+	if !slices.Contains(e.public, "y.example.com:8443") || len(e.hosts) != 0 || len(e.blocked) != 1 {
+		t.Errorf("public %v, hosts %v, blocked %v", e.public, e.hosts, e.blocked)
+	}
+	if a := e.build().Allow; !slices.Equal(a.Public, []string{"y.example.com:8443"}) || len(a.Hosts) != 0 {
+		t.Errorf("the profile gets %+v", a)
 	}
 	if !strings.Contains(plain(e.View().Content), "+ x.example.com") {
 		t.Error("the other blocked host should still be offered")

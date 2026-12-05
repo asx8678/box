@@ -86,7 +86,7 @@
 71. Claude Code preset; a missing file path is created as a folder. M, later
 72. Hide files inside the project, such as `.env`. M, later
 73. Programs with files beside `bin/` only get `bin`. M, later
-74. Team-wide presets and network groups from a shared file. M, later
+74. Team-wide presets and network groups from a shared file. M, later **Partly done**: groups of your own in `~/.config/box/network.toml`, turned on per folder. Presets, and sharing the file with a team, are still open.
 75. Remove the no-op shell presets; offer proxy variables; edit set variables. S, later
 
 ## Network
