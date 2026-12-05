@@ -163,6 +163,8 @@ func newEditor(opts Options) *editor {
 	e.input = textinput.New()
 	e.input.Prompt = ""
 	e.input.ShowSuggestions = true
+	e.name.SetStyles(inputStyles())
+	e.input.SetStyles(inputStyles())
 	e.view = viewport.New()
 	e.view.SoftWrap = true
 	e.baseline = e.build()
@@ -471,7 +473,7 @@ func (e *editor) submitInput() tea.Cmd {
 		e.items = append(e.items, item{path: path, on: true, extra: true})
 		e.setNote(false, "Added %s, read-only. Click read-only to make it writable.", path)
 	case "host":
-		host := cleanHost(e.input.Value())
+		host := profile.CleanHost(e.input.Value())
 		if err := profile.CheckHost(host); err != nil {
 			e.inputErr = err.Error()
 			return nil
@@ -484,6 +486,9 @@ func (e *editor) submitInput() tea.Cmd {
 		e.public = slices.DeleteFunc(e.public, func(h string) bool { return h == host })
 		e.hosts = append(e.hosts, host)
 		e.setNote(false, "Added %s to the allowed network.", host)
+		if suffix := profile.EveryonesWildcard(host); suffix != "" {
+			e.setNote(true, "Added %s. Anyone can get a name under %s, so this reaches everybody's sites there, not one owner's.", host, suffix)
+		}
 	case "env":
 		name := strings.TrimSpace(e.input.Value())
 		if err := profile.CheckEnvName(name); err != nil {
@@ -518,6 +523,10 @@ func (e *editor) flushInput() bool {
 
 func (e *editor) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if e.page.update(msg) {
+		if _, ok := msg.(tea.BackgroundColorMsg); ok {
+			e.name.SetStyles(inputStyles())
+			e.input.SetStyles(inputStyles())
+		}
 		if _, ok := msg.(tea.WindowSizeMsg); ok {
 			e.view.SetWidth(layoutWidth(e.width) - 2)
 			e.view.SetHeight(max(3, e.height-9))
@@ -1043,7 +1052,11 @@ func (e *editor) describe(id string) string {
 			b := e.blocked[i]
 			tried := prog + " tried to reach " + b.Host + " and box blocked it: " + b.Reason + ". "
 			if b.Group != "" {
-				return tried + "It belongs to " + b.GroupLabel + ": this ticks that group."
+				note := ""
+				if gi := slices.IndexFunc(e.groups, func(g groupItem) bool { return g.ID == b.Group }); gi >= 0 && e.groups[gi].Note != "" {
+					note = " ⚠ " + e.groups[gi].Note
+				}
+				return tried + "It belongs to " + b.GroupLabel + ": this ticks that whole group." + note
 			}
 			return tried + "Allow it from now on."
 		}

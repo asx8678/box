@@ -174,3 +174,25 @@ func TestClickedHostsAreValidatedAndKeptApart(t *testing.T) {
 		t.Errorf("round trip: %+v, %v", got.Allow, err)
 	}
 }
+
+func TestWildcardsOnSharedSuffixes(t *testing.T) {
+	// A registry's suffix is never one owner's.
+	for _, bad := range []string{"*.co.uk", "*.com.au", "*.co.jp:8443"} {
+		if err := CheckHost(bad); err == nil || !strings.Contains(err.Error(), "anyone can register") {
+			t.Errorf("%q: %v", bad, err)
+		}
+	}
+	// A company's shared suffix may be wanted (box's own lists hold some),
+	// so it is allowed, and named so that the user can be told.
+	for entry, suffix := range map[string]string{
+		"*.github.io": "github.io", "*.githubusercontent.com": "githubusercontent.com", "*.s3.amazonaws.com:443": "s3.amazonaws.com",
+		"*.example.com": "", "*.me.github.io": "", "github.io": "", "10.0.0.5": "",
+	} {
+		if err := CheckHost(entry); err != nil {
+			t.Errorf("%q refused: %v", entry, err)
+		}
+		if got := EveryonesWildcard(entry); got != suffix {
+			t.Errorf("EveryonesWildcard(%q) = %q, want %q", entry, got, suffix)
+		}
+	}
+}

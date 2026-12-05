@@ -71,6 +71,8 @@ box's flags go **before** the program name; everything after it goes to the prog
 | `box --allow HOST kiro-cli` | Allow a host in the program's profile. A box that is running picks it up at its next try |
 | `box --allow HOST --here` | Allow it in this folder, for every program run here |
 | `box --allow-group npm --here` | The same for a whole group: one of box's, or one of your own |
+| `box --disallow HOST kiro-cli` | Take a host back from the profile; `--here` from this folder, `--disallow-group` for a group |
+| `box --unmute HOST` | Report a muted host again when it is blocked |
 | `box --net-log` | Show what restricted networks allowed and blocked lately |
 | `box -r kiro-cli` | Delete the program's profiles and folder memory; asks separately about its private home |
 | `box --doctor` | Check bubblewrap, the kernel and WSL |
@@ -91,8 +93,9 @@ Any program starts from the same default: project read-write, network off, nothi
 
 After a restricted run, box says what it blocked and names the two commands below.
 
-- `box --blocked` lists the blocked hosts, newest first: how often, by which profile, in which folder and why. On a terminal it is a screen where one key allows the host (`a`), every name under its domain such as `*.example.com` (`w`), or the whole group it belongs to such as npm (`g`). Tab chooses where: in the folder it was blocked in, or in the profile that asked. `m` mutes a host: it stays blocked and is no longer reported. Piped, or with `--no-tui`, the same list is a table.
-- `box --allow HOST <program>` allows one host in the program's profile, and `box --allow HOST --here` in this folder. `--allow-group NAME` does the same for a group.
+- `box --blocked` lists the blocked hosts, newest first: how often, by which profile, in which folder and why. On a terminal it is a screen where one key allows the host (`a`), every name under its domain such as `*.example.com` (`w`), or the whole group it belongs to such as npm (`g`; the screen says first what the whole group reaches). Tab chooses where: in the folder it was blocked in, or in the profile that asked. `m` mutes a host: it stays blocked and is no longer reported. `u` undoes the last change made on the screen. Piped, or with `--no-tui`, the same list is a table, followed by the muted hosts.
+- `w` never offers a domain where anyone can get a name: not `*.co.uk`, and not hosts of other people's sites such as `*.github.io` or `*.s3.amazonaws.com` (box uses the Public Suffix List). Such a wildcard can still be typed under Custom, except a registry's own such as `*.co.uk`, and box says what it reaches.
+- `box --allow HOST <program>` allows one host in the program's profile, and `box --allow HOST --here` in this folder. `--allow-group NAME` does the same for a group. A pasted URL is fine: box keeps only the host. `--here` is refused in your home folder and in `/`, where it would cover every project. `box --disallow` and `--disallow-group` take a host or group back, and `box --unmute HOST` reports a muted host again.
 - `box -e <program>` offers the same hosts under **Blocked lately**.
 
 A box that is running follows these changes, so the program's next try gets through without a restart. Only the allowed list is followed: switching the network off or on needs a new run.
@@ -127,6 +130,10 @@ hosts  = ["api.stripe.com"]         # allowed from the blocked list: public addr
 A setting on `~/code` reaches every project below it. These settings are kept here and not in the project, because a boxed program can write the project and would otherwise allow itself more. A folder is known by its path, so a project that moves needs its entry moved too.
 
 `box --dry-run` shows the whole list a run would get and where each part comes from. A mistake in either file stops restricted runs, with a message naming the file; other runs don't read them.
+
+## Colours
+
+box's screens follow the terminal's background: each asks the terminal for it and picks a dark or a light palette. `BOX_THEME=dark` or `BOX_THEME=light` fixes the palette, for a terminal that doesn't answer; `BOX_THEME=auto` (or none) follows the terminal. With `NO_COLOR` set there are no colours, and the chosen half of a switch shows in brackets, `[read-write]`. When box starts a program without showing a screen first, the grey of its one-line summary is the terminal's own dimmed colour. There are no other themes, and colours can't be set one by one.
 
 ## Known limits
 

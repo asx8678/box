@@ -28,6 +28,7 @@ const usage = `usage: box [flags] <program> [program args...]
        box -r [-y] <program>
        box --blocked [--here] [program]
        box --allow HOST <program> | box --allow HOST --here
+       box --disallow HOST <program> | box --disallow HOST --here
        box --doctor | --net-log | --version | -h
 
 Runs <program> inside a bubblewrap sandbox limited to the current folder.
@@ -54,6 +55,11 @@ program untouched.
   --allow-group NAME
                the same for a whole group: one of box's, or with --here one
                of your own from ~/.config/box/network.toml
+  --disallow HOST, --disallow-group NAME
+               take it back: from the program's profile, or with --here from
+               this folder
+  --unmute HOST
+               report a muted host again when it is blocked
   --version    print box's version
 
 With no profile yet, an editor opens (mouse or keyboard); with several,
@@ -61,6 +67,9 @@ a picker. Profiles live in ~/.config/box/profiles/<program>/.
 
 Exit codes: the program's own; 125 box error (nothing ran); 126 can't run
 or a Windows program; 127 not found.
+
+Colours follow the terminal's background. BOX_THEME=dark or BOX_THEME=light
+fixes them; NO_COLOR turns them off.
 `
 
 type options struct {
@@ -71,6 +80,8 @@ type options struct {
 	list, reset, yes      bool
 	edit                  bool
 	allow, allowGroup     string
+	disallow              string
+	disallowGroup, unmute string
 	blocked, here         bool
 }
 
@@ -96,21 +107,29 @@ func parse(args []string) (options, []string, error) {
 	fs.BoolVar(&o.edit, "e", false, "")
 	fs.StringVar(&o.allow, "allow", "", "")
 	fs.StringVar(&o.allowGroup, "allow-group", "", "")
+	fs.StringVar(&o.disallow, "disallow", "", "")
+	fs.StringVar(&o.disallowGroup, "disallow-group", "", "")
+	fs.StringVar(&o.unmute, "unmute", "", "")
 	fs.BoolVar(&o.blocked, "blocked", false, "")
 	fs.BoolVar(&o.here, "here", false, "")
 	if err := fs.Parse(args); err != nil {
 		return o, nil, err
 	}
-	allowing := o.allow != "" || o.allowGroup != ""
+	changing := 0 // of the flags that change what a restricted network allows
+	for _, v := range []string{o.allow, o.allowGroup, o.disallow, o.disallowGroup, o.unmute} {
+		if v != "" {
+			changing++
+		}
+	}
 	switch {
-	case o.allow != "" && o.allowGroup != "":
-		return o, nil, errors.New("--allow and --allow-group can't be used together")
-	case o.blocked && allowing:
-		return o, nil, errors.New("--blocked can't be combined with --allow or --allow-group")
-	case o.here && !o.blocked && !allowing:
-		return o, nil, errors.New("--here only goes with --allow, --allow-group or --blocked")
-	case (o.blocked || allowing) && (o.newProfile != "" || o.edit || o.reset || o.dryRun || o.net || o.noNet):
-		return o, nil, errors.New("--allow, --allow-group and --blocked can't be combined with -n, -e, -r, --dry-run, --net or --no-net")
+	case changing > 1:
+		return o, nil, errors.New("--allow, --allow-group, --disallow, --disallow-group and --unmute go one at a time")
+	case o.blocked && changing > 0:
+		return o, nil, errors.New("--blocked can't be combined with --allow, --disallow or --unmute")
+	case o.here && (o.unmute != "" || !o.blocked && changing == 0):
+		return o, nil, errors.New("--here only goes with --allow, --allow-group, --disallow, --disallow-group or --blocked")
+	case (o.blocked || changing > 0) && (o.newProfile != "" || o.edit || o.reset || o.dryRun || o.net || o.noNet):
+		return o, nil, errors.New("--allow, --disallow, --unmute and --blocked can't be combined with -n, -e, -r, --dry-run, --net or --no-net")
 	case o.here && o.profile != "":
 		return o, nil, errors.New("--here is for the folder, whatever the profile: leave -p out")
 	}
@@ -135,9 +154,15 @@ func parse(args []string) (options, []string, error) {
 // Run executes box with args (without argv[0]) and returns the exit code.
 // On success it doesn't return: box is replaced by bwrap.
 func Run(args []string, stdout, stderr io.Writer) int {
+	// Colours: BOX_THEME fixes the palette; otherwise each screen asks the
+	// terminal for its background. A wrong value only costs that choice.
+	if err := tui.SetTheme(os.Getenv("BOX_THEME")); err != nil {
+		fmt.Fprintf(stderr, "box: warning: %v; colours follow the terminal\n", err)
+	}
 	o, rest, err := parse(args)
 	if err != nil {
-		fmt.Fprintf(stderr, "box: %v\n\n%s", err, usage)
+		// The whole usage would push the one line that matters off the screen.
+		fmt.Fprintf(stderr, "box: %v\n     box -h lists the flags; they go before the program's name\n", err)
 		return ExitBox
 	}
 	switch {
@@ -171,6 +196,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return showBlocked(h, dirs, o, rest, stdout, stderr)
 	case o.allow != "" || o.allowGroup != "":
 		return allow(h, dirs, o, rest, stdout, stderr)
+	case o.disallow != "" || o.disallowGroup != "" || o.unmute != "":
+		return disallow(h, dirs, o, rest, stdout, stderr)
 	case o.reset:
 		if len(rest) != 1 {
 			return fail(stderr, errors.New("usage: box -r [-y] <program>"))

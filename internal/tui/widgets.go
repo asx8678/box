@@ -3,13 +3,16 @@ package tui
 import (
 	"fmt"
 	"image/color"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 
+	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/colorprofile"
 	"github.com/charmbracelet/x/ansi"
 )
 
@@ -50,7 +53,10 @@ func (p *page) update(msg tea.Msg) bool {
 	case tea.WindowSizeMsg:
 		p.width, p.height = msg.Width, msg.Height
 	case tea.BackgroundColorMsg:
-		applyTheme(msg.IsDark())
+		if themeFixed == "" {
+			applyTheme(msg.IsDark())
+			themeKnown = true
+		}
 	case tea.MouseMotionMsg:
 		p.hover = p.hitID(msg.Mouse())
 	default:
@@ -81,6 +87,12 @@ func (p *page) draw(ls []line, title string) tea.View {
 	if p.shown.IsZero() {
 		p.shown = time.Now()
 	}
+	// Nothing may be wider than the terminal: it would wrap under the next line.
+	if p.width > 0 {
+		for i := range ls {
+			ls[i] = fit(ls[i], p.width)
+		}
+	}
 	var content string
 	content, p.hits = render(ls)
 	v := tea.NewView(content)
@@ -106,10 +118,62 @@ var (
 	segOn, segOff, segOffHover, pillRW, pillRO   lipgloss.Style
 )
 
-func init() { applyTheme(true) }
+func init() {
+	applyTheme(true)
+	// Without colour, a chosen toggle shows as [chosen]: it is told apart by
+	// its fill otherwise. NO_COLOR gives ASCII, TERM=dumb no styling at all.
+	markChoices = colorprofile.Env(os.Environ()) <= colorprofile.ASCII
+}
+
+var (
+	themeDark  = true // the palette in use
+	themeFixed string // "dark" or "light" when BOX_THEME chose; "" follows the terminal
+	themeKnown bool   // the palette was chosen, by BOX_THEME or the terminal's answer
+	// markChoices marks the chosen half of a toggle with brackets, for
+	// terminals that show no colour.
+	markChoices bool
+)
+
+// SetTheme fixes the palette: "dark" or "light". "" or "auto" follows the
+// terminal's background, which box asks the terminal for. Anything else is
+// an error, and changes nothing.
+func SetTheme(name string) error {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "", "auto":
+		themeFixed = ""
+	case "dark":
+		themeFixed, themeKnown = "dark", true
+		applyTheme(true)
+	case "light":
+		themeFixed, themeKnown = "light", true
+		applyTheme(false)
+	default:
+		return fmt.Errorf("BOX_THEME=%q isn't dark, light or auto", name)
+	}
+	return nil
+}
+
+// inputStyles are the text boxes' colours for the palette in use, with
+// the cursor in the accent colour.
+func inputStyles() textinput.Styles {
+	s := textinput.DefaultStyles(themeDark)
+	s.Cursor.Color = styleAccent.GetForeground()
+	return s
+}
+
+// choice renders one half of a segmented toggle in st, with brackets
+// around the chosen one when the terminal shows no colour. Both take the
+// same room, so nothing moves.
+func choice(st lipgloss.Style, label string, on bool) string {
+	if markChoices && on {
+		return st.Render("[" + label + "]")
+	}
+	return st.Render(" " + label + " ")
+}
 
 // applyTheme sets every style for a dark or light terminal background.
 func applyTheme(dark bool) {
+	themeDark = dark
 	pick := func(darkHex, lightHex string) color.Color {
 		if dark {
 			return lipgloss.Color(darkHex)
@@ -157,18 +221,29 @@ func applyTheme(dark bool) {
 func txt(s string) seg                       { return seg{text: s} }
 func styled(st lipgloss.Style, s string) seg { return seg{text: st.Render(Printable(s))} }
 
-// Printable shows control characters, escape sequences among them, as
-// visible escapes, so a file or folder name can't drive the terminal.
+// hidden reports whether r would act on the terminal or the text around it
+// instead of showing: control characters (escape sequences start with
+// one), and format characters such as a right-to-left override or a
+// zero-width space, which can make a name read as something else.
+func hidden(r rune) bool {
+	return unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp)
+}
+
+// Printable shows hidden characters as visible escapes, so a file, folder
+// or host name can't drive the terminal or disguise itself.
 func Printable(s string) string {
-	if !strings.ContainsFunc(s, unicode.IsControl) {
+	if !strings.ContainsFunc(s, hidden) {
 		return s
 	}
 	var b strings.Builder
 	for _, r := range s {
-		if unicode.IsControl(r) {
-			fmt.Fprintf(&b, "\\x%02x", r)
-		} else {
+		switch {
+		case !hidden(r):
 			b.WriteRune(r)
+		case r <= 0xff:
+			fmt.Fprintf(&b, "\\x%02x", r)
+		default:
+			fmt.Fprintf(&b, "\\u%04x", r)
 		}
 	}
 	return b.String()
@@ -238,7 +313,7 @@ func (e *editor) segment(id, label string, on bool) seg {
 	if e.focused(id) {
 		st = st.Underline(true).Bold(true)
 	}
-	return seg{text: st.Render(" " + label + " "), id: id}
+	return seg{text: choice(st, label, on), id: id}
 }
 
 // pill is a folder's access mode as a tinted, clickable chip.
@@ -458,11 +533,34 @@ func menu(labels, details []string, selected int, idPrefix string, w int) []line
 	return out
 }
 
+// fit cuts a line that is wider than w columns.
+func fit(l line, w int) line {
+	if width(l) <= w {
+		return l
+	}
+	var out line
+	room := w
+	for _, s := range l {
+		sw := lipgloss.Width(s.text)
+		if sw > room {
+			if room > 0 {
+				s.text = ansi.Truncate(s.text, room, "")
+				out = append(out, s)
+			}
+			break
+		}
+		out = append(out, s)
+		room -= sw
+	}
+	return out
+}
+
 // layoutWidth is the width to lay out for: the terminal, capped so lines
-// stay readable on very wide terminals.
+// stay readable on very wide terminals. Below 30 columns the layout gives
+// up and draw cuts what doesn't fit.
 func layoutWidth(termWidth int) int {
 	if termWidth <= 0 {
 		return 80
 	}
-	return min(max(termWidth, 50), 100)
+	return min(max(termWidth, 30), 100)
 }

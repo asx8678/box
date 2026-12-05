@@ -12,16 +12,18 @@ import (
 // BlockedRow is one host a restricted network refused, in the browser: for
 // one profile, in one folder.
 type BlockedRow struct {
-	Host     string // as an allowed entry
-	Who      string // "program/profile"
-	Program  string
-	Folder   string // for display; "" when the log has none
-	Count    int
-	Ago      string // "2 min ago"
-	Reason   string
-	Group    string // the label of a group that would allow it, or ""
-	Wildcard string // "*.domain", or ""
-	Private  bool   // it resolved into a private network: not allowed from here
+	Host    string // as an allowed entry
+	Who     string // "program/profile"
+	Program string
+	Folder  string // for display; "" when the log has none
+	Count   int
+	Ago     string // "2 min ago"
+	Reason  string
+	Group   string // the label of a group that would allow it, or ""
+	// GroupNote is the group's caution, such as whose accounts it reaches.
+	GroupNote string
+	Wildcard  string // "*.domain", or ""
+	Private   bool   // it resolved into a private network: not allowed from here
 }
 
 // What the browser asks Apply to do with a row.
@@ -40,6 +42,10 @@ type BrowseOptions struct {
 	// its profile, and returns the rows still blocked and a line saying what
 	// it did. The browser itself changes nothing.
 	Apply func(i int, action string, folder bool) ([]BlockedRow, string, error)
+	// Undo takes back the last thing Apply changed, the same way.
+	Undo func() ([]BlockedRow, string, error)
+	// Muted is how many hosts are muted: blocked, but not among Rows.
+	Muted func() int
 }
 
 // Browse shows the blocked hosts, newest first, until the user leaves. Each
@@ -66,13 +72,8 @@ func newBrowser(opts BrowseOptions) *browser {
 
 func (m *browser) Init() tea.Cmd { return tea.RequestBackgroundColor }
 
-// visible is how many rows fit between the header and the footer.
-func (m *browser) visible() int {
-	if m.height <= 0 {
-		return 10
-	}
-	return min(max(m.height-20, 3), 20)
-}
+// visible is how many rows of the list fit on the screen.
+func (m *browser) visible() int { return m.layout(m.cols()).rows }
 
 // move shifts the cursor and scrolls so that it stays on screen.
 func (m *browser) move(delta int) {
@@ -123,6 +124,21 @@ func (m *browser) act(action string) {
 	m.move(0)
 }
 
+// undo takes back the last change this visit made.
+func (m *browser) undo() {
+	if m.opts.Undo == nil {
+		return
+	}
+	rows, note, err := m.opts.Undo()
+	if err != nil {
+		m.say(true, "%v", err)
+		return
+	}
+	m.rows = rows
+	m.say(false, "%s", note)
+	m.move(0)
+}
+
 func (m *browser) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if m.page.update(msg) {
 		return m, nil
@@ -153,6 +169,8 @@ func (m *browser) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.act(AllowGroup)
 		case "m":
 			m.act(Mute)
+		case "u", "ctrl+z":
+			m.undo()
 		case "esc", "q", "ctrl+c":
 			return m, tea.Quit
 		}
@@ -162,6 +180,8 @@ func (m *browser) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch {
 		case id == "close":
 			return m, tea.Quit
+		case id == "undo":
+			m.undo()
 		case id == "scope:folder":
 			m.folder = true
 		case id == "scope:profile":
@@ -192,44 +212,197 @@ func (m *browser) segment(id, label string, on bool) seg {
 	case m.hover == id:
 		st = segOffHover
 	}
-	return seg{text: st.Render(" " + label + " "), id: id}
+	return seg{text: choice(st, label, on), id: id}
 }
 
-func (m *browser) View() tea.View {
-	w := layoutWidth(m.width)
+// cols and lines are the terminal's size, or a usual one before it is known.
+func (m *browser) cols() int {
+	if m.width <= 0 {
+		return 80
+	}
+	return min(m.width, 100)
+}
+
+func (m *browser) lines() int {
+	if m.height <= 0 {
+		return 40
+	}
+	return m.height
+}
+
+// browseLayout is the screen in parts: the list gets the lines the others
+// leave.
+type browseLayout struct {
+	head, scope, foot []line
+	rows              int // how many rows of the list fit
+}
+
+// layout fits the screen to the terminal. It starts with everything and,
+// while the list would get fewer than three rows, gives up first the big
+// header, then the explanation of where hosts are allowed, then the
+// spacing and the full sentence about the chosen row. A group's caution,
+// the buttons, the note and the keys always stay.
+func (m *browser) layout(w int) browseLayout {
+	l := browseLayout{head: m.header(w, false), scope: m.scope(w, false), foot: m.footer(w, false)}
 	n := len(m.rows)
-	count := fmt.Sprintf("%d hosts blocked lately", n)
-	if n == 1 {
+	avail := func() int { return m.lines() - len(l.head) - len(l.scope) - len(l.foot) - 1 } // 1: the list's title
+	for _, shrink := range []func(){
+		func() { l.head = m.header(w, true) },
+		func() { l.scope = m.scope(w, true) },
+		func() { l.foot = m.footer(w, true) },
+	} {
+		if avail() >= max(1, min(n, 3)) {
+			break
+		}
+		shrink()
+	}
+	l.rows = avail()
+	if n > l.rows {
+		l.rows-- // the "1 to 9 of 30" line
+	}
+	l.rows = max(1, l.rows)
+	return l
+}
+
+func (m *browser) header(w int, compact bool) []line {
+	count := fmt.Sprintf("%d hosts blocked lately", len(m.rows))
+	if len(m.rows) == 1 {
 		count = "1 host blocked lately"
 	}
-	ls := banner(m.opts.Title, line{styled(styleDim, count+" · each stays blocked until you allow it")}, w)
+	if m.opts.Muted != nil {
+		if k := m.opts.Muted(); k > 0 {
+			count += fmt.Sprintf(" · %d muted (box --unmute HOST)", k)
+		}
+	}
+	if compact {
+		return []line{{txt(" "), styled(styleBrand, "✻ box"), styled(styleFaint, "  │  "), txt(Printable(m.opts.Title) + "  "), styled(styleDim, count)}}
+	}
+	return append(banner(m.opts.Title, line{styled(styleDim, count)}, w), line{})
+}
 
+func (m *browser) scope(w int, compact bool) []line {
+	folder, profile := "in its folder", "in its profile"
+	if w < 56 {
+		folder, profile = "folder", "profile"
+	}
+	label := "Where"
+	if compact {
+		label = "Allow"
+	}
+	toggle := line{txt("    "), styled(styleDim, pad(label, 9)),
+		m.segment("scope:folder", folder, m.folder), m.segment("scope:profile", profile, !m.folder)}
+	if compact {
+		return []line{toggle}
+	}
 	where := "For every program run in the folder where it was blocked, and in the folders below it."
 	if !m.folder {
 		where = "For the profile that asked, in every folder where that profile is used."
 	}
-	ls = append(ls, line{}, section("Allow", ""),
-		line{txt("    "), styled(styleDim, pad("Where", 9)),
-			m.segment("scope:folder", "in its folder", m.folder), m.segment("scope:profile", "in its profile", !m.folder)})
-	ls = append(ls, indent(wrap(where, styleDim, w-14), 13)...)
+	ls := []line{section("Allow", ""), toggle}
+	ls = append(ls, indent(wrap(where, styleDim, w-6), 4)...)
+	return append(ls, line{})
+}
 
-	ls = append(ls, line{}, section("Blocked", "newest first"))
+func (m *browser) footer(w int, compact bool) []line {
+	n := len(m.rows)
+	var detail, caution []line
+	var buttons [][]seg
+	if n > 0 {
+		row := m.rows[max(0, min(m.cursor, n-1))]
+		in := ""
+		if row.Folder != "" {
+			in = " in " + row.Folder
+		}
+		detail = indent(wrap(fmt.Sprintf("%s tried to reach %s%s and box blocked it: %s.", row.Who, Printable(row.Host), in, row.Reason),
+			stylePlain, w-4), 1)
+		buttons = append(buttons, []seg{m.button("act:"+AllowHost, "Allow", primary, false), txt("  ")})
+		if row.Wildcard != "" && !row.Private {
+			buttons = append(buttons, []seg{m.button("act:"+AllowWildcard, "Allow "+row.Wildcard, secondary, false), txt("  ")})
+		}
+		if row.Group != "" && !row.Private {
+			buttons = append(buttons, []seg{m.button("act:"+AllowGroup, "Allow all of "+row.Group, secondary, false), txt("  ")})
+			if row.GroupNote != "" {
+				// What the whole group reaches, before anyone presses g.
+				caution = indent(wrap("⚠ All of "+row.Group+": "+row.GroupNote, styleWarn, w-4), 1)
+			}
+		}
+		buttons = append(buttons, []seg{m.button("act:"+Mute, "Mute", secondary, false), txt("  ")})
+	}
+	if m.opts.Undo != nil {
+		buttons = append(buttons, []seg{m.button("undo", "Undo", secondary, false), txt("  ")})
+	}
+	buttons = append(buttons, []seg{m.button("close", "Close", secondary, false), txt(" ")})
+	btn := indent(flow(buttons, w-2), 1)
+	var note []line
+	if m.note != "" {
+		st := styleOK
+		if m.warn {
+			st = styleWarn
+		}
+		note = indent(wrap(m.note, st, w-4), 1)
+	}
+	keys := []string{"↑↓", "choose", "tab", "folder or profile", "a", "allow", "w", "*.domain", "g", "group", "m", "mute"}
+	if m.opts.Undo != nil {
+		keys = append(keys, "u", "undo")
+	}
+	keys = append(keys, "esc", "close")
+	keyLines := hints(w, keys...)
+
+	var ls []line
+	if compact {
+		ls = append(ls, caution...)
+		ls = append(ls, btn...)
+		ls = append(ls, note...)
+		return append(ls, keyLines...)
+	}
+	ls = append(ls, line{})
+	ls = append(ls, detail...)
+	ls = append(ls, caution...)
+	ls = append(ls, rule(w), line{})
+	ls = append(ls, btn...)
+	ls = append(ls, line{})
+	if len(note) > 0 {
+		ls = append(ls, note...)
+		ls = append(ls, line{})
+	}
+	return append(ls, keyLines...)
+}
+
+// shortenMiddle keeps both ends of s within n columns: a host name differs
+// from its neighbours at the start and says whose it is at the end.
+func shortenMiddle(s string, n int) string {
+	r := []rune(s)
+	if n < 5 || len(r) <= n {
+		return s
+	}
+	head := (n - 1) / 2
+	return string(r[:head]) + "…" + string(r[len(r)-(n-1-head):])
+}
+
+func (m *browser) View() tea.View {
+	w := m.cols()
+	lay := m.layout(w)
+	n := len(m.rows)
+	ls := append([]line{}, lay.head...)
+	ls = append(ls, lay.scope...)
+	ls = append(ls, section("Blocked", "newest first"))
 	if n == 0 {
 		ls = append(ls, line{txt("    "), styled(styleOK, "✓ nothing left to review")})
 	}
-	last := min(n, m.top+m.visible())
+	top := max(0, min(m.top, n-lay.rows))
+	last := min(n, top+lay.rows)
 	hostWidth := 12
-	for _, row := range m.rows[min(m.top, n):last] {
+	for _, row := range m.rows[top:last] {
 		hostWidth = max(hostWidth, lipgloss.Width(Printable(row.Host)))
 	}
-	hostWidth = min(hostWidth, max(20, w-46))
-	for i := m.top; i < last; i++ {
+	hostWidth = min(hostWidth, max(16, w-40))
+	for i := top; i < last; i++ {
 		row := m.rows[i]
 		ptr, st := "    ", stylePlain
 		if i == m.cursor {
 			ptr, st = "  "+styleAccent.Render("❯")+" ", styleFocus
 		}
-		l := line{txt(ptr), seg{text: st.Render(pad(shorten(Printable(row.Host), hostWidth), hostWidth)), id: "r:" + strconv.Itoa(i)},
+		l := line{txt(ptr), seg{text: st.Render(pad(shortenMiddle(Printable(row.Host), hostWidth), hostWidth)), id: "r:" + strconv.Itoa(i)},
 			styled(styleDim, fmt.Sprintf("  %4d×  %-11s %s", row.Count, row.Ago, row.Who))}
 		switch {
 		case row.Private:
@@ -239,42 +412,12 @@ func (m *browser) View() tea.View {
 		}
 		ls = append(ls, l)
 	}
-	if n > m.visible() {
-		ls = append(ls, line{txt("    "), styled(styleFaint, fmt.Sprintf("%d to %d of %d", m.top+1, last, n))})
+	if n > lay.rows {
+		ls = append(ls, line{txt("    "), styled(styleFaint, fmt.Sprintf("%d to %d of %d", top+1, last, n))})
 	}
-
-	ls = append(ls, line{})
-	buttons := [][]seg{}
-	if n > 0 {
-		row := m.rows[m.cursor]
-		in := ""
-		if row.Folder != "" {
-			in = " in " + row.Folder
-		}
-		ls = append(ls, indent(wrap(fmt.Sprintf("%s tried to reach %s%s and box blocked it: %s.", row.Who, row.Host, in, row.Reason),
-			stylePlain, w-4), 1)...)
-		buttons = append(buttons, []seg{m.button("act:"+AllowHost, "Allow", primary, false), txt("  ")})
-		if row.Wildcard != "" && !row.Private {
-			buttons = append(buttons, []seg{m.button("act:"+AllowWildcard, "Allow "+row.Wildcard, secondary, false), txt("  ")})
-		}
-		if row.Group != "" && !row.Private {
-			buttons = append(buttons, []seg{m.button("act:"+AllowGroup, "Allow all of "+row.Group, secondary, false), txt("  ")})
-		}
-		buttons = append(buttons, []seg{m.button("act:"+Mute, "Mute", secondary, false), txt("  ")})
+	ls = append(ls, lay.foot...)
+	for i := range ls {
+		ls[i] = fit(ls[i], w)
 	}
-	buttons = append(buttons, []seg{m.button("close", "Close", secondary, false), txt(" ")})
-	ls = append(ls, rule(w), line{})
-	ls = append(ls, indent(flow(buttons, w-2), 1)...)
-	ls = append(ls, line{})
-	if m.note != "" {
-		st := styleOK
-		if m.warn {
-			st = styleWarn
-		}
-		ls = append(ls, indent(wrap(m.note, st, w-4), 1)...)
-		ls = append(ls, line{})
-	}
-	ls = append(ls, hints(w, "↑↓", "choose", "tab", "folder or profile", "a", "allow", "w", "allow *.domain",
-		"g", "allow its group", "m", "mute: stays blocked, no longer listed", "esc", "close")...)
 	return m.draw(ls, "box")
 }

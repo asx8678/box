@@ -182,7 +182,7 @@ func TestApplyBlocked(t *testing.T) {
 	}
 	apply := func(entry, action string, folder bool) error {
 		t.Helper()
-		_, err := applyBlocked(host.OS{}, d, row(entry), action, folder)
+		_, _, err := applyBlocked(host.OS{}, d, row(entry), action, folder)
 		return err
 	}
 
@@ -453,4 +453,210 @@ func TestParseNetworkFlags(t *testing.T) {
 			t.Errorf("%v should be refused", args)
 		}
 	}
+}
+
+// One key must never allow more than one owner's names: not everything
+// under a registry's suffix, nor under a host where anyone can get a name.
+func TestWildcardIsNeverEveryones(t *testing.T) {
+	for _, host := range []string{"attacker.github.io", "bucket.s3.amazonaws.com", "x.herokuapp.com", "x.pages.dev", "x.vercel.app",
+		"d111.cloudfront.net", "x.blob.core.windows.net", "foo.co.uk", "x.com.au", "example.com"} {
+		if got := wildcardFor(host, 443); got != "" {
+			t.Errorf("%s offers %q", host, got)
+		}
+	}
+	for host, want := range map[string]string{
+		"api.stripe.com":      "*.stripe.com",
+		"a.me.github.io":      "*.me.github.io",
+		"www.foo.co.uk":       "*.foo.co.uk",
+		"wiki.corp.example":   "*.corp.example", // a name under no known top-level domain
+		"a.t.co":              "*.t.co",
+		"docs.aws.amazon.com": "*.aws.amazon.com",
+	} {
+		if got := wildcardFor(host, 443); got != want {
+			t.Errorf("%s offers %q, want %q", host, got, want)
+		}
+	}
+}
+
+func TestAllowHereRefusesTheWholeHome(t *testing.T) {
+	d, proj := netHome(t)
+	run := func(dir string, o options, rest ...string) (string, int) {
+		t.Chdir(dir)
+		var out, errs bytes.Buffer
+		code := allow(host.OS{}, d, o, rest, &out, &errs)
+		return out.String() + errs.String(), code
+	}
+	for _, dir := range []string{d.Home, filepath.Dir(d.Home), "/"} {
+		if out, code := run(dir, options{allow: "example.com", here: true}); code != ExitBox || !strings.Contains(out, "every project") {
+			t.Errorf("--here in %s: exit %d: %s", dir, code, out)
+		}
+	}
+	if _, err := os.Stat(profile.NetworkFoldersPath(d)); err == nil {
+		t.Error("something was written all the same")
+	}
+	if out, code := run(proj, options{allow: "example.com", here: true}); code != 0 {
+		t.Errorf("in a project: exit %d: %s", code, out)
+	}
+}
+
+// What is pasted is tidied the way the editor does it.
+func TestAllowTidiesWhatIsPasted(t *testing.T) {
+	d, proj := netHome(t)
+	t.Chdir(proj)
+	saveProfile(t, d, "tool", "default", nil)
+	for _, pasted := range []string{"https://Docs.Example.com/guide?x=1", " docs.example.com. ", "DOCS.example.com"} {
+		var out, errs bytes.Buffer
+		if code := allow(host.OS{}, d, options{allow: pasted}, []string{"tool"}, &out, &errs); code != 0 {
+			t.Errorf("%q: exit %d: %s%s", pasted, code, out.String(), errs.String())
+		}
+	}
+	if p := loadProfile(t, d, "tool", "default"); !slices.Equal(p.Allow.Public, []string{"docs.example.com"}) {
+		t.Errorf("allow.public = %v", p.Allow.Public)
+	}
+}
+
+func TestAMistypedFlagDoesNotPrintTheWholeUsage(t *testing.T) {
+	var out, errs bytes.Buffer
+	if code := Run([]string{"--alow", "example.com", "sh"}, &out, &errs); code != ExitBox {
+		t.Errorf("exit %d", code)
+	}
+	if got := errs.String(); !strings.Contains(got, "-alow") || !strings.Contains(got, "box -h") || strings.Count(got, "\n") > 3 {
+		t.Errorf("the error is buried:\n%s", got)
+	}
+}
+
+func TestDisallowAndUnmute(t *testing.T) {
+	d, proj := netHome(t)
+	t.Chdir(proj)
+	saveProfile(t, d, "tool", "default", func(p *profile.Profile) {
+		p.Allow = profile.Allow{Groups: []string{"npm"}, Hosts: []string{"typed.example.com"}, Public: []string{"clicked.example.com"}}
+	})
+	os.WriteFile(profile.NetworkPath(d), []byte("[[group]]\nid = \"company\"\nhosts = [\"wiki.corp.example\"]\n"), 0o600)
+	os.WriteFile(profile.NetworkFoldersPath(d), []byte("mute = [\"noise.example.com\"]\n\n"+
+		"[folder.\"~/code\"]\nhosts = [\"parent.example.com\"]\n\n"+
+		"[folder.\""+proj+"\"]\ngroups = [\"company\"]\nhosts = [\"here.example.com\"]\n"), 0o600)
+	run := func(o options, rest ...string) (string, int) {
+		var out, errs bytes.Buffer
+		code := disallow(host.OS{}, d, o, rest, &out, &errs)
+		return out.String() + errs.String(), code
+	}
+
+	for _, o := range []options{{disallow: "clicked.example.com"}, {disallow: "https://Typed.Example.com/docs"}, {disallowGroup: "npm"}} {
+		if out, code := run(o, "tool"); code != 0 || !strings.Contains(out, "no longer allowed in tool's profile default") {
+			t.Errorf("%+v: exit %d: %s", o, code, out)
+		}
+	}
+	if a := loadProfile(t, d, "tool", "default").Allow; len(a.Groups)+len(a.Hosts)+len(a.Public) != 0 {
+		t.Errorf("the profile still allows %+v", a)
+	}
+	if out, code := run(options{disallow: "clicked.example.com"}, "tool"); code != 0 || !strings.Contains(out, "nothing changed") {
+		t.Errorf("again: exit %d: %s", code, out)
+	}
+
+	for _, o := range []options{{disallow: "here.example.com", here: true}, {disallowGroup: "company", here: true}} {
+		if out, code := run(o); code != 0 || !strings.Contains(out, "no longer allowed in ~/code/shop") {
+			t.Errorf("%+v: exit %d: %s", o, code, out)
+		}
+	}
+	// What a folder above allows still gets through, so say where it is.
+	if out, code := run(options{disallow: "parent.example.com", here: true}); code != ExitBox || !strings.Contains(out, "allowed by ~/code") {
+		t.Errorf("allowed by a folder above: exit %d: %s", code, out)
+	}
+	if out, code := run(options{disallow: "never.example.com", here: true}); code != 0 || !strings.Contains(out, "nothing changed") {
+		t.Errorf("never allowed: exit %d: %s", code, out)
+	}
+
+	if out, code := run(options{unmute: "noise.example.com"}); code != 0 || !strings.Contains(out, "reported again") {
+		t.Errorf("--unmute: exit %d: %s", code, out)
+	}
+	if out, code := run(options{unmute: "noise.example.com"}); code != 0 || !strings.Contains(out, "isn't muted") {
+		t.Errorf("--unmute again: exit %d: %s", code, out)
+	}
+	if out, code := run(options{unmute: "noise.example.com"}, "tool"); code != ExitBox {
+		t.Errorf("--unmute with a program: exit %d: %s", code, out)
+	}
+	if out, code := run(options{disallow: "x.example.com"}); code != ExitBox || !strings.Contains(out, "--here") {
+		t.Errorf("neither a program nor --here: exit %d: %s", code, out)
+	}
+
+	shared, err := profile.LoadNetwork(host.OS{}, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, left := shared.Folder[proj]; left || len(shared.Mute) != 0 || !slices.Equal(shared.Folder["~/code"].Hosts, []string{"parent.example.com"}) {
+		t.Errorf("folders %+v, mute %v", shared.Folder, shared.Mute)
+	}
+	for _, args := range [][]string{{"--disallow", "a.example.com", "tool"}, {"--disallow-group", "npm", "--here"}, {"--unmute", "a.example.com"}} {
+		if _, _, err := parse(args); err != nil {
+			t.Errorf("%v: %v", args, err)
+		}
+	}
+	for _, args := range [][]string{{"--unmute", "a.example.com", "--here"}, {"--allow", "a.example.com", "--disallow", "b.example.com", "tool"},
+		{"--blocked", "--unmute", "a.example.com"}, {"--disallow", "a.example.com", "--dry-run", "tool"}} {
+		if _, _, err := parse(args); err == nil {
+			t.Errorf("%v should be refused", args)
+		}
+	}
+}
+
+// Undoing takes back exactly what one key changed, and nothing that was
+// there before it.
+func TestApplyBlockedCanBeUndone(t *testing.T) {
+	d, proj := netHome(t)
+	saveProfile(t, d, "tool", "default", nil)
+	os.WriteFile(profile.NetworkFoldersPath(d), []byte("[folder.\""+proj+"\"]\nhosts = [\"before.example.com\"]\n"), 0o600)
+	row := blockedRow{entry: "a.example.com", program: "tool", profile: "default", folder: proj, wildcard: "*.example.com",
+		group: profile.NetGroup{ID: "npm", Label: "npm"}}
+	state := func() string {
+		shared, err := profile.LoadNetwork(host.OS{}, d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := loadProfile(t, d, "tool", "default").Allow
+		return strings.Join(shared.Folder[proj].Hosts, ",") + "|" + strings.Join(shared.Folder[proj].Groups, ",") + "|" +
+			strings.Join(shared.Mute, ",") + "|" + strings.Join(a.Public, ",") + "|" + strings.Join(a.Groups, ",")
+	}
+	start := state()
+	for _, tt := range []struct {
+		action string
+		folder bool
+		after  string
+	}{
+		{tui.AllowHost, true, "before.example.com,a.example.com||||"},
+		{tui.AllowWildcard, true, "before.example.com,*.example.com||||"},
+		{tui.AllowGroup, true, "before.example.com|npm|||"},
+		{tui.Mute, true, "before.example.com||a.example.com||"},
+		{tui.AllowHost, false, "before.example.com|||a.example.com|"},
+		{tui.AllowGroup, false, "before.example.com||||npm"},
+	} {
+		note, back, err := applyBlocked(host.OS{}, d, row, tt.action, tt.folder)
+		if err != nil || back == nil || !strings.Contains(note, "u undoes this") {
+			t.Fatalf("%s: note %q, back %v, err %v", tt.action, note, back != nil, err)
+		}
+		if got := state(); got != tt.after {
+			t.Errorf("%s (folder %v): state %q, want %q", tt.action, tt.folder, got, tt.after)
+		}
+		if note, err := back(); err != nil || note == "" {
+			t.Errorf("undoing %s: %q, %v", tt.action, note, err)
+		}
+		if got := state(); got != start {
+			t.Errorf("after undoing %s: state %q, want %q", tt.action, got, start)
+		}
+	}
+	// What was allowed before isn't this key's to take back.
+	existing := row
+	existing.entry = "before.example.com"
+	if _, back, err := applyBlocked(host.OS{}, d, existing, tui.AllowHost, true); err != nil || back != nil {
+		t.Errorf("allowing what is allowed already: back %v, err %v", back != nil, err)
+	}
+}
+
+func TestAWrongThemeIsOnlyAWarning(t *testing.T) {
+	t.Setenv("BOX_THEME", "blue")
+	var out, errs bytes.Buffer
+	if code := Run([]string{"--version"}, &out, &errs); code != 0 || !strings.Contains(errs.String(), "BOX_THEME=\"blue\"") || !strings.Contains(out.String(), "box") {
+		t.Errorf("exit %d\nstdout %s\nstderr %s", code, out.String(), errs.String())
+	}
+	t.Setenv("BOX_THEME", "")
+	tui.SetTheme("")
 }

@@ -39,7 +39,7 @@
 32. The editor and `-l` hide tools, set variables, git protection and sandbox switches. M, now
 33. Preview: add a plain summary, a copy key, and fix its keys on narrow screens. M, later
 34. The banner cuts the folder path; wide characters and long words break rows. S, later
-35. On a light terminal the text boxes keep dark colours. S, now
+35. On a light terminal the text boxes keep dark colours. S, now **Done**: the text boxes follow the palette; `BOX_THEME=dark|light|auto` fixes or follows it.
 36. The ▾ on the access pill suggests a menu; unticked rows keep a coloured pill. S, later
 
 ## Editor behaviour

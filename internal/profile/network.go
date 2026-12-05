@@ -301,6 +301,44 @@ func (n *Network) MuteHost(host string) bool {
 	return true
 }
 
+// DisallowHost takes host out of what the canonical folder dir allows. It
+// reports false if dir itself didn't list it.
+func (n *Network) DisallowHost(dir, host string) bool {
+	key := n.key(dir)
+	fa := n.Folder[key]
+	i := slices.Index(fa.Hosts, host)
+	if i < 0 {
+		return false
+	}
+	fa.Hosts = slices.Delete(slices.Clone(fa.Hosts), i, i+1)
+	n.Folder[key] = fa
+	return true
+}
+
+// DisallowGroup turns group id off for the canonical folder dir. It
+// reports false if dir itself hadn't turned it on.
+func (n *Network) DisallowGroup(dir, id string) bool {
+	key := n.key(dir)
+	fa := n.Folder[key]
+	i := slices.Index(fa.Groups, id)
+	if i < 0 {
+		return false
+	}
+	fa.Groups = slices.Delete(slices.Clone(fa.Groups), i, i+1)
+	n.Folder[key] = fa
+	return true
+}
+
+// Unmute has box report host again. It reports false if it wasn't muted.
+func (n *Network) Unmute(host string) bool {
+	i := slices.Index(n.Mute, host)
+	if i < 0 {
+		return false
+	}
+	n.Mute = slices.Delete(slices.Clone(n.Mute), i, i+1)
+	return true
+}
+
 // Save checks and writes network-folders.toml. Like a profile it is
 // rewritten whole, so comments added by hand aren't kept; network.toml,
 // the user's own file, is never written.

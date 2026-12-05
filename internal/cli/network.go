@@ -70,16 +70,21 @@ func logTarget(target string) (host string, port uint16, entry string, ok bool) 
 }
 
 // wildcardFor offers "*.domain" for a host name with a label to spare, as
-// an entry for port. It offers nothing for an address, for a bare domain,
-// or where the domain looks like a shared suffix such as co.uk, which
-// would allow everyone's sites.
+// an entry for port. One key must never allow more than one owner's names,
+// so it offers nothing where anyone can get a name under the domain: a
+// registry's suffix such as co.uk, or a host of other people's sites such
+// as github.io or s3.amazonaws.com (the Public Suffix List knows both).
+// The program chooses which hosts get blocked, so it could bait for that.
+// Nor does it offer anything for an address or a bare domain.
 func wildcardFor(host string, port uint16) string {
 	if _, err := netip.ParseAddr(host); err == nil {
 		return ""
 	}
 	_, domain, ok := strings.Cut(host, ".")
-	labels := strings.Split(domain, ".")
-	if !ok || len(labels) < 2 || len(labels) == 2 && len(labels[0]) <= 3 && len(labels[1]) == 2 {
+	if !ok || !strings.Contains(domain, ".") {
+		return ""
+	}
+	if shared, _ := profile.SharedSuffix(domain); shared {
 		return ""
 	}
 	entry := entryFor("*."+domain, port)

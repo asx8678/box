@@ -20,6 +20,7 @@ import (
 // The tests send keys at once; TestEarlyKeysAreIgnored covers the grace.
 func TestMain(m *testing.M) {
 	keyGrace = 0
+	markChoices = false // the tests' terminal may have no colour; TestChoicesAreMarkedWithoutColour covers it
 	os.Exit(m.Run())
 }
 

@@ -147,11 +147,24 @@ func showBlocked(h host.Host, dirs profile.Dirs, o options, rest []string, stdou
 	rows := blockedRows(dirs, shared, program, under)
 	if len(rows) == 0 {
 		fmt.Fprintln(stdout, "nothing to review: restricted networks blocked nothing lately that isn't allowed or muted by now")
+		printMuted(stdout, shared.Mute)
 		return 0
 	}
 	if o.noTUI || !interactive() {
 		printBlocked(stdout, rows, dirs.Home)
+		printMuted(stdout, shared.Mute)
 		return 0
+	}
+	// What this visit changed, newest last, each with its way back.
+	var undo []func() (string, error)
+	muted := len(shared.Mute)
+	refresh := func() ([]tui.BlockedRow, error) {
+		shared, err := profile.LoadNetwork(h, dirs)
+		if err != nil {
+			return nil, err
+		}
+		rows, muted = blockedRows(dirs, shared, program, under), len(shared.Mute)
+		return browseRows(rows, dirs.Home), nil
 	}
 	title := "blocked hosts"
 	if program != "" {
@@ -160,20 +173,32 @@ func showBlocked(h host.Host, dirs profile.Dirs, o options, rest []string, stdou
 	err = tui.Browse(tui.BrowseOptions{
 		Title: title,
 		Rows:  browseRows(rows, dirs.Home),
+		Muted: func() int { return muted },
 		Apply: func(i int, action string, folder bool) ([]tui.BlockedRow, string, error) {
 			if i < 0 || i >= len(rows) {
 				return browseRows(rows, dirs.Home), "", nil
 			}
-			note, err := applyBlocked(h, dirs, rows[i], action, folder)
+			note, back, err := applyBlocked(h, dirs, rows[i], action, folder)
 			if err != nil {
 				return nil, "", err
 			}
-			shared, err := profile.LoadNetwork(h, dirs)
+			if back != nil {
+				undo = append(undo, back)
+			}
+			now, err := refresh()
+			return now, note, err
+		},
+		Undo: func() ([]tui.BlockedRow, string, error) {
+			if len(undo) == 0 {
+				return browseRows(rows, dirs.Home), "Nothing to undo: this visit changed nothing yet.", nil
+			}
+			note, err := undo[len(undo)-1]()
 			if err != nil {
 				return nil, "", err
 			}
-			rows = blockedRows(dirs, shared, program, under)
-			return browseRows(rows, dirs.Home), note, nil
+			undo = undo[:len(undo)-1]
+			now, err := refresh()
+			return now, note, err
 		},
 	})
 	if err != nil {
@@ -188,7 +213,8 @@ func browseRows(rows []blockedRow, home string) []tui.BlockedRow {
 	for _, r := range rows {
 		out = append(out, tui.BlockedRow{
 			Host: r.entry, Who: r.program + "/" + r.profile, Program: r.program, Folder: tilde(r.folder, home),
-			Count: r.count, Ago: ago(r.last), Reason: r.reason, Group: r.group.Label, Wildcard: r.wildcard, Private: r.private,
+			Count: r.count, Ago: ago(r.last), Reason: r.reason, Group: r.group.Label, GroupNote: r.group.Note,
+			Wildcard: r.wildcard, Private: r.private,
 		})
 	}
 	return out
@@ -218,6 +244,14 @@ func printBlocked(w io.Writer, rows []blockedRow, home string) {
 		"A box that is running picks the change up at its next try.\n")
 }
 
+// printMuted names the hosts that are blocked but no longer listed, and
+// the way to list them again.
+func printMuted(w io.Writer, muted []string) {
+	if len(muted) > 0 {
+		fmt.Fprintf(w, "muted, so not listed: %s (box --unmute HOST lists one again)\n", strings.Join(muted, ", "))
+	}
+}
+
 // ago says how long ago an RFC 3339 time was, roughly.
 func ago(stamp string) string {
 	t, err := time.Parse(time.RFC3339, stamp)
@@ -238,58 +272,195 @@ func ago(stamp string) string {
 
 // applyBlocked carries out one of the browser's actions on a row: for the
 // folder it was blocked in, or else for the profile that asked. It returns
-// a line saying what it did.
-func applyBlocked(h host.Host, dirs profile.Dirs, row blockedRow, action string, folder bool) (string, error) {
+// a line saying what it did and the way back, which is nil when the action
+// changed nothing, so that undoing never takes away what was there before.
+func applyBlocked(h host.Host, dirs profile.Dirs, row blockedRow, action string, folder bool) (string, func() (string, error), error) {
 	shared, err := profile.LoadNetwork(h, dirs)
 	if err != nil {
-		return "", err
+		return "", nil, err
+	}
+	// inFolders changes network-folders.toml as it is by then.
+	inFolders := func(change func(*profile.Network), done string) func() (string, error) {
+		return func() (string, error) {
+			shared, err := profile.LoadNetwork(h, dirs)
+			if err != nil {
+				return "", err
+			}
+			change(shared)
+			return done, shared.Save()
+		}
 	}
 	if action == tui.Mute {
-		shared.MuteHost(row.entry)
-		if err := shared.Save(); err != nil {
-			return "", err
+		var back func() (string, error)
+		if shared.MuteHost(row.entry) {
+			back = inFolders(func(n *profile.Network) { n.Unmute(row.entry) }, fmt.Sprintf("Unmuted %s: it is listed again.", row.entry))
 		}
-		return fmt.Sprintf("Muted %s: it stays blocked and is no longer listed.", row.entry), nil
+		if err := shared.Save(); err != nil {
+			return "", nil, err
+		}
+		return fmt.Sprintf("Muted %s: it stays blocked and is no longer listed. u undoes this.", row.entry), back, nil
 	}
 	// One key never lets a name lead into the user's own network.
 	if row.private {
-		return "", fmt.Errorf("%s resolves into a private network; to allow that, type it under Custom: box -e %s", row.entry, row.program)
+		return "", nil, fmt.Errorf("%s resolves into a private network; to allow that, type it under Custom: box -e %s", row.entry, row.program)
 	}
 	host, group, what := row.entry, "", row.entry
 	switch action {
 	case tui.AllowHost:
 	case tui.AllowWildcard:
 		if host, what = row.wildcard, row.wildcard; host == "" {
-			return "", fmt.Errorf("there is no wider name to offer for %s", row.entry)
+			return "", nil, fmt.Errorf("there is no wider name to offer for %s", row.entry)
 		}
 	case tui.AllowGroup:
 		if host, group, what = "", row.group.ID, "the "+row.group.Label+" group"; group == "" {
-			return "", fmt.Errorf("none of the groups allows %s", row.entry)
+			return "", nil, fmt.Errorf("none of the groups allows %s", row.entry)
 		}
 	default:
-		return "", fmt.Errorf("box doesn't know how to %q a blocked host", action)
+		return "", nil, fmt.Errorf("box doesn't know how to %q a blocked host", action)
 	}
+	var back func() (string, error)
 	if folder {
 		if !filepath.IsAbs(row.folder) {
-			return "", errors.New("box hadn't recorded the folder when this was blocked; allow it in the profile instead")
+			return "", nil, errors.New("box hadn't recorded the folder when this was blocked; allow it in the profile instead")
 		}
-		if group != "" {
-			shared.AllowGroup(row.folder, group)
-		} else {
-			shared.AllowHost(row.folder, host)
+		where := tilde(row.folder, dirs.Home)
+		took := fmt.Sprintf("Took %s back from %s.", what, where)
+		switch {
+		case group != "" && shared.AllowGroup(row.folder, group):
+			back = inFolders(func(n *profile.Network) { n.DisallowGroup(row.folder, group) }, took)
+		case group == "" && shared.AllowHost(row.folder, host):
+			back = inFolders(func(n *profile.Network) { n.DisallowHost(row.folder, host) }, took)
 		}
 		if err := shared.Save(); err != nil {
-			return "", err
+			return "", nil, err
 		}
-		return fmt.Sprintf("Allowed %s in %s, for every restricted program run there.", what, tilde(row.folder, dirs.Home)), nil
+		return fmt.Sprintf("Allowed %s in %s, for every restricted program run there. u undoes this.", what, where), back, nil
 	}
 	if group != "" && row.group.Kind == profile.OwnKind {
-		return "", fmt.Errorf("%s is a group of your own; those are turned on per folder: press tab", row.group.Label)
+		return "", nil, fmt.Errorf("%s is a group of your own; those are turned on per folder: press tab", row.group.Label)
 	}
-	if _, _, err := allowInProfile(dirs, row.program, row.profile, host, group); err != nil {
-		return "", err
+	_, changed, err := allowInProfile(dirs, row.program, row.profile, host, group)
+	if err != nil {
+		return "", nil, err
 	}
-	return fmt.Sprintf("Allowed %s in %s's profile %s.", what, row.program, row.profile), nil
+	if changed {
+		back = func() (string, error) {
+			_, err := disallowInProfile(dirs, row.program, row.profile, host, group)
+			return fmt.Sprintf("Took %s back from %s's profile %s.", what, row.program, row.profile), err
+		}
+	}
+	return fmt.Sprintf("Allowed %s in %s's profile %s. u undoes this.", what, row.program, row.profile), back, nil
+}
+
+// disallowInProfile takes host, or else one of box's groups, out of a
+// saved profile, and reports whether that changed it. A host leaves both
+// of the profile's lists: the typed ones and those allowed from the list
+// of blocked ones.
+func disallowInProfile(d profile.Dirs, program, name, host, group string) (bool, error) {
+	path := profile.Path(d, program, name)
+	p, err := profile.Load(path, program)
+	if err != nil {
+		return false, err
+	}
+	before := len(p.Allow.Groups) + len(p.Allow.Hosts) + len(p.Allow.Public)
+	if group != "" {
+		p.Allow.Groups = slices.DeleteFunc(p.Allow.Groups, func(g string) bool { return g == group })
+	} else {
+		p.Allow.Hosts = slices.DeleteFunc(p.Allow.Hosts, func(h string) bool { return h == host })
+		p.Allow.Public = slices.DeleteFunc(p.Allow.Public, func(h string) bool { return h == host })
+	}
+	if len(p.Allow.Groups)+len(p.Allow.Hosts)+len(p.Allow.Public) == before {
+		return false, nil
+	}
+	return true, profile.Save(path, p)
+}
+
+// disallow is box --disallow, --disallow-group and --unmute: the way back
+// from box --allow, from the browser's keys, and from muting.
+func disallow(h host.Host, dirs profile.Dirs, o options, rest []string, stdout, stderr io.Writer) int {
+	shared, err := profile.LoadNetwork(h, dirs)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	if o.unmute != "" {
+		host := profile.CleanHost(o.unmute)
+		if len(rest) != 0 {
+			return fail(stderr, errors.New("--unmute takes only the host: a host is muted for every program"))
+		}
+		if !shared.Unmute(host) {
+			fmt.Fprintf(stdout, "%s isn't muted; nothing changed\n", host)
+			printMuted(stdout, shared.Mute)
+			return 0
+		}
+		if err := shared.Save(); err != nil {
+			return fail(stderr, err)
+		}
+		fmt.Fprintf(stdout, "%s is reported again when it is blocked\n", host)
+		return 0
+	}
+	wd, err := workdir(h)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	host, group := profile.CleanHost(o.disallow), o.disallowGroup
+	what := host
+	if group != "" {
+		what = "the " + group + " group"
+	}
+	const live = "a box that is running follows at its next connection"
+
+	if o.here {
+		if len(rest) != 0 {
+			return fail(stderr, errors.New("--here is for this folder, whatever the program: leave the program out"))
+		}
+		changed := false
+		if group != "" {
+			changed = shared.DisallowGroup(wd, group)
+		} else {
+			changed = shared.DisallowHost(wd, host)
+		}
+		if !changed {
+			// It may still get through, by a folder above this one.
+			for _, key := range shared.Over(wd) {
+				fa := shared.Folder[key]
+				if group != "" && slices.Contains(fa.Groups, group) || group == "" && slices.Contains(fa.Hosts, host) {
+					return fail(stderr, fmt.Errorf("%s is allowed by %s, a folder above this one: run this there, or edit %s",
+						what, key, profile.NetworkFoldersPath(dirs)))
+				}
+			}
+			fmt.Fprintf(stdout, "%s isn't allowed by %s; nothing changed\n", what, tilde(wd, dirs.Home))
+			return 0
+		}
+		if err := shared.Save(); err != nil {
+			return fail(stderr, err)
+		}
+		fmt.Fprintf(stdout, "%s is no longer allowed in %s\n%s\n", what, tilde(wd, dirs.Home), live)
+		return 0
+	}
+
+	if len(rest) != 1 {
+		return fail(stderr, errors.New("name the program whose profile loses it, or add --here for this folder:\n"+
+			"  box --disallow HOST <program>\n  box --disallow HOST --here"))
+	}
+	program := filepath.Base(rest[0])
+	if !profile.ValidName(program) {
+		return fail(stderr, fmt.Errorf("%q is not a valid program name", program))
+	}
+	name, err := profileFor(dirs, o, program, wd, stderr)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	changed, err := disallowInProfile(dirs, program, name, host, group)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	if !changed {
+		fmt.Fprintf(stdout, "%s isn't in %s's profile %s; nothing changed\n"+
+			"box --dry-run %s shows where each allowed host comes from\n", what, program, name, program)
+		return 0
+	}
+	fmt.Fprintf(stdout, "%s is no longer allowed in %s's profile %s\n%s\n", what, program, name, live)
+	return 0
 }
 
 // allowInProfile adds host, or else one of box's groups, to a saved
@@ -358,7 +529,7 @@ func allow(h host.Host, dirs profile.Dirs, o options, rest []string, stdout, std
 	if err != nil {
 		return fail(stderr, err)
 	}
-	host, group := strings.ToLower(strings.TrimSpace(o.allow)), o.allowGroup
+	host, group := profile.CleanHost(o.allow), o.allowGroup
 	what := host
 	var g profile.NetGroup
 	if group != "" {
@@ -375,11 +546,20 @@ func allow(h host.Host, dirs profile.Dirs, o options, rest []string, stdout, std
 	} else if err := profile.CheckHost(host); err != nil {
 		return fail(stderr, err)
 	}
-	const live = "a box that is running picks it up at its next try"
+	live := "a box that is running picks it up at its next try"
+	if suffix := profile.EveryonesWildcard(host); suffix != "" {
+		live += fmt.Sprintf("\nnote: anyone can get a name under %s, so %s reaches everybody's sites there, not one owner's", suffix, host)
+	}
 
 	if o.here {
 		if len(rest) != 0 {
 			return fail(stderr, errors.New("--here allows it for every program run in this folder: leave the program out"))
+		}
+		// box doesn't run in these folders either: an entry here would reach
+		// every project. Whoever means that can write it by hand.
+		if wd == "/" || profile.Within(dirs.Home, wd) {
+			return fail(stderr, fmt.Errorf("refusing to allow it for %s: that would cover every project in it; cd into a project first\n"+
+				"     (an entry for a folder of projects, such as ~/code, can be written by hand in %s)", tilde(wd, dirs.Home), profile.NetworkFoldersPath(dirs)))
 		}
 		changed := false
 		if group != "" {

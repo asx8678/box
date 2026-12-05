@@ -3,10 +3,12 @@ package tui
 import (
 	"errors"
 	"fmt"
+	"image/color"
 	"slices"
 	"strings"
 	"testing"
 
+	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
@@ -203,5 +205,181 @@ func TestBrowseScrollsAndClicks(t *testing.T) {
 	}
 	if _, cmd := m.Update(press(tea.KeyEscape)); cmd == nil {
 		t.Error("esc should close the browser")
+	}
+}
+
+// The screen is never taller or wider than the terminal, so nothing it
+// says scrolls away and no line wraps under another.
+func TestBrowseFitsTheTerminal(t *testing.T) {
+	var rows []BlockedRow
+	for i := range 30 {
+		rows = append(rows, BlockedRow{Host: fmt.Sprintf("host-%02d.a-rather-long-name.example.com", i), Who: "kiro-cli/default", Program: "kiro-cli",
+			Folder: "~/code/shop", Count: 1, Ago: "2 min ago", Reason: "not in the allowed network", Wildcard: "*.example.com",
+			Group: "AWS", GroupNote: "Reaches every AWS account and S3 bucket, not only yours."})
+	}
+	for _, size := range [][2]int{{100, 40}, {80, 24}, {80, 15}, {60, 20}, {40, 30}} {
+		m, _ := newTestBrowser(rows)
+		m.Update(tea.WindowSizeMsg{Width: size[0], Height: size[1]})
+		m.Update(press(tea.KeyDown))
+		m.note = "Allowed the npm group in ~/code/shop, for every restricted program run there. u undoes this."
+		lines := strings.Split(plain(m.View().Content), "\n")
+		widest := 0
+		for _, l := range lines {
+			widest = max(widest, lipgloss.Width(l))
+		}
+		if len(lines) > size[1] || widest > size[0] {
+			t.Errorf("%dx%d: the screen is %d lines, %d wide", size[0], size[1], len(lines), widest)
+		}
+		if view := strings.Join(lines, "\n"); !strings.Contains(view, "host-01") {
+			t.Errorf("%dx%d: the chosen row isn't on screen:\n%s", size[0], size[1], view)
+		}
+	}
+}
+
+func TestBrowseShowsAGroupsCautionAndCanUndo(t *testing.T) {
+	m, calls := newTestBrowser([]BlockedRow{
+		{Host: "s3.amazonaws.com", Who: "tool/default", Program: "tool", Folder: "~/p", Count: 1, Reason: "not in the allowed network",
+			Group: "AWS", GroupNote: "Reaches every AWS account and S3 bucket, not only yours."},
+	})
+	muted := 2
+	m.opts.Muted = func() int { return muted }
+	undone := 0
+	m.opts.Undo = func() ([]BlockedRow, string, error) {
+		undone++
+		return m.opts.Rows, "Took the AWS group back from ~/p.", nil
+	}
+	view := plain(m.View().Content)
+	for _, want := range []string{"Reaches every AWS account", "2 muted", "u undo"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("the screen lacks %q:\n%s", want, view)
+		}
+	}
+	m.Update(press('g'))
+	if len(*calls) != 1 || len(m.rows) != 0 {
+		t.Fatalf("g: %v, rows %v", *calls, m.rows)
+	}
+	m.Update(press('u'))
+	if undone != 1 || len(m.rows) != 1 || !strings.Contains(m.note, "Took the AWS group back") || m.warn {
+		t.Errorf("u: undone %d, rows %v, note %q", undone, m.rows, m.note)
+	}
+	m.opts.Undo = func() ([]BlockedRow, string, error) { return nil, "", errors.New("can't write it") }
+	m.Update(press('u'))
+	if len(m.rows) != 1 || !m.warn || !strings.Contains(m.note, "can't write it") {
+		t.Errorf("a failed undo: rows %v, note %q", m.rows, m.note)
+	}
+}
+
+// A name can't hide what it is: characters that change the direction of
+// text or take no room are shown, like control characters.
+func TestPrintableShowsHiddenCharacters(t *testing.T) {
+	for in, want := range map[string]string{
+		"evil\u202etxt.exe": "evil\\u202etxt.exe", // right-to-left override
+		"a\u200bb":          "a\\u200bb",          // zero-width space
+		"x\u2066y\u2069":    "x\\u2066y\\u2069",   // isolates
+		"line\u2028break":   "line\\u2028break",   // line separator
+		"\ufeffbom":         "\\ufeffbom",
+		"tab\there":         "tab\\x09here",
+		"café 日本 ünï ⚡":     "café 日本 ünï ⚡",
+	} {
+		if got := Printable(in); got != want {
+			t.Errorf("Printable(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// On a light terminal the text boxes take the light colours too.
+func TestTextBoxesFollowALightTerminal(t *testing.T) {
+	t.Cleanup(func() { applyTheme(true) })
+	e := newTestEditor(t)
+	e.Update(tea.BackgroundColorMsg{Color: color.White})
+	light := textinput.DefaultStyles(false)
+	for name, s := range map[string]textinput.Styles{"name": e.name.Styles(), "input": e.input.Styles()} {
+		if fmt.Sprint(s.Blurred.Text.GetForeground()) != fmt.Sprint(light.Blurred.Text.GetForeground()) {
+			t.Errorf("%s box: blurred text %v, want the light %v", name, s.Blurred.Text.GetForeground(), light.Blurred.Text.GetForeground())
+		}
+	}
+}
+
+func TestBoxThemeFixesThePalette(t *testing.T) {
+	t.Cleanup(func() { SetTheme(""); applyTheme(true); themeKnown = false })
+	if err := SetTheme("light"); err != nil || themeDark || !themeKnown {
+		t.Fatalf("light: err %v, dark %v, known %v", err, themeDark, themeKnown)
+	}
+	e := newTestEditor(t)
+	e.Update(tea.BackgroundColorMsg{Color: color.Black}) // the terminal's answer doesn't override it
+	if themeDark {
+		t.Error("BOX_THEME=light was overridden by the terminal")
+	}
+	if got, want := fmt.Sprint(e.input.Styles().Blurred.Text.GetForeground()), fmt.Sprint(textinput.DefaultStyles(false).Blurred.Text.GetForeground()); got != want {
+		t.Errorf("text box: %s, want %s", got, want)
+	}
+	if err := SetTheme("Dark"); err != nil || !themeDark {
+		t.Errorf("Dark: %v", err)
+	}
+	if err := SetTheme("blue"); err == nil || !strings.Contains(err.Error(), "BOX_THEME") || !themeDark {
+		t.Errorf("blue: err %v, dark %v", err, themeDark)
+	}
+	if err := SetTheme("auto"); err != nil {
+		t.Fatal(err)
+	}
+	e.Update(tea.BackgroundColorMsg{Color: color.White})
+	if themeDark {
+		t.Error("auto doesn't follow the terminal")
+	}
+	themeKnown = false
+	if !launchDim().GetFaint() {
+		t.Error("with no theme known, the launch line should let the terminal dim its own colour")
+	}
+	themeKnown = true
+	if launchDim().GetFaint() {
+		t.Error("with a known theme, the launch line uses the palette")
+	}
+}
+
+func TestChoicesAreMarkedWithoutColour(t *testing.T) {
+	t.Cleanup(func() { markChoices = false })
+	markChoices = true
+	e := newTestEditor(t)
+	view := plain(e.View().Content)
+	if !strings.Contains(view, "[read-write]") || strings.Contains(view, "[read-only]") || !strings.Contains(view, "[off]") {
+		t.Errorf("the chosen halves aren't marked:\n%s", view)
+	}
+	m, _ := newTestBrowser([]BlockedRow{{Host: "a.example.com", Who: "t/d", Program: "t", Folder: "~/p", Count: 1}})
+	if v := plain(m.View().Content); !strings.Contains(v, "[in its folder]") || strings.Contains(v, "[in its profile]") {
+		t.Errorf("the browser's toggle isn't marked:\n%s", v)
+	}
+	markChoices = false
+	if strings.Contains(plain(e.View().Content), "[read-write]") {
+		t.Error("with colour, the toggle shouldn't change")
+	}
+}
+
+// Every screen fits a narrow terminal: nothing is wider than it.
+func TestScreensFitANarrowTerminal(t *testing.T) {
+	for _, cols := range []int{40, 30, 24} {
+		e := newTestEditor(t)
+		e.p.Network = profile.NetRestricted
+		e.Update(tea.WindowSizeMsg{Width: cols, Height: 40})
+		p := &picker{title: "box · tool · which profile?", choices: []Choice{{"default", "net off · project read-write"}, {"web", "net on"}}, chosen: -1}
+		p.Update(tea.WindowSizeMsg{Width: cols, Height: 20})
+		c := &confirm{title: "box · reset tool", body: []string{"Profiles to delete: default, web"}, question: "Reset tool?"}
+		c.Update(tea.WindowSizeMsg{Width: cols, Height: 20})
+		for name, content := range map[string]string{"editor": e.View().Content, "picker": p.View().Content, "confirm": c.View().Content} {
+			for i, l := range strings.Split(plain(content), "\n") {
+				if w := lipgloss.Width(l); w > cols {
+					t.Errorf("%s at %d columns: line %d is %d wide: %q", name, cols, i, w, l)
+					break
+				}
+			}
+		}
+	}
+}
+
+func TestTheEditorWarnsWhatAWholeGroupReaches(t *testing.T) {
+	e := newTestEditor(t)
+	e.p.Network = profile.NetRestricted
+	e.blocked = []Blocked{{Host: "s3.amazonaws.com", Reason: "not in the allowed network", Group: "aws", GroupLabel: "AWS"}}
+	if help := e.describe("b:0"); !strings.Contains(help, "whole group") || !strings.Contains(help, "every AWS account") {
+		t.Errorf("help %q", help)
 	}
 }

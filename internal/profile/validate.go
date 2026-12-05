@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"golang.org/x/net/publicsuffix"
 )
 
 var (
@@ -90,10 +92,65 @@ func CheckHost(s string) error {
 	if n, _ := strconv.Atoi(port); hasPort && (n < 1 || n > 65535) {
 		return fmt.Errorf("%q: the port must be between 1 and 65535", s)
 	}
-	if suffix, ok := strings.CutPrefix(name, "*."); ok && !strings.Contains(suffix, ".") {
-		return fmt.Errorf("%q would allow every host under .%s; name the domain, such as *.example.%s", s, suffix, suffix)
+	if suffix, ok := strings.CutPrefix(name, "*."); ok {
+		if !strings.Contains(suffix, ".") {
+			return fmt.Errorf("%q would allow every host under .%s; name the domain, such as *.example.%s", s, suffix, suffix)
+		}
+		if shared, registry := SharedSuffix(suffix); shared && registry {
+			return fmt.Errorf("%q would allow every site under .%s, where anyone can register a name; name the domain, such as *.example.%s",
+				s, suffix, suffix)
+		}
 	}
 	return nil
+}
+
+// SharedSuffix reports whether anyone can get a name directly under domain,
+// by the Public Suffix List: a registry's suffix ("com", "co.uk"), or a
+// company's that hosts other people's sites ("github.io",
+// "s3.amazonaws.com"); registry tells the two apart. A wildcard on such a
+// suffix reaches everybody's sites there, not one owner's. A name under no
+// known top-level domain, such as a LAN's, has only its last label shared.
+func SharedSuffix(domain string) (shared, registry bool) {
+	suffix, icann := publicsuffix.PublicSuffix(domain)
+	return suffix == domain, icann
+}
+
+// EveryonesWildcard returns the suffix when entry is a wildcard on a
+// company's shared suffix, such as "*.github.io". CheckHost allows those,
+// because some are wanted (box's own lists hold *.githubusercontent.com),
+// but whoever types one should be told what it reaches. Box itself never
+// offers one.
+func EveryonesWildcard(entry string) string {
+	name, _, _ := strings.Cut(entry, ":")
+	suffix, ok := strings.CutPrefix(name, "*.")
+	if !ok {
+		return ""
+	}
+	if shared, _ := SharedSuffix(suffix); !shared {
+		return ""
+	}
+	return suffix
+}
+
+// CleanHost tidies a typed or pasted host or IP address: lower case, of a
+// pasted URL only the host (and port), a name without its closing dot, and
+// an address in its usual form. CheckHost then says whether it will do.
+func CleanHost(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if _, rest, ok := strings.Cut(s, "://"); ok {
+		s, _, _ = strings.Cut(rest, "/")
+		s, _, _ = strings.Cut(s, "?")
+	}
+	if bare, ok := strings.CutPrefix(s, "["); ok && strings.HasSuffix(bare, "]") {
+		s = strings.TrimSuffix(bare, "]") // a URL's [IPv6] without a port
+	}
+	if addr, err := netip.ParseAddr(s); err == nil {
+		return addr.String()
+	}
+	if !strings.Contains(s, ":") {
+		s = strings.TrimSuffix(s, ".") // "example.com." is example.com
+	}
+	return s
 }
 
 // Validate checks the profile on its own, without looking at the machine.

@@ -198,3 +198,16 @@ Built on top of sections 2 to 6, in `internal/profile/network.go`,
   keeps the policy in force. Only the list is followed, not the network mode.
 - **Still open:** a deny list that beats every allow; holding a blocked
   request until the user answers; sharing groups with a team (backlog 74).
+
+### Follow-up from the final review
+
+- `w` and typed wildcards are checked against the Public Suffix List
+  (`golang.org/x/net/publicsuffix`): one key never offers a suffix where
+  anyone can get a name (`*.github.io`, `*.s3.amazonaws.com`, `*.co.uk`).
+  Typed, a registry's suffix is refused and a company's is allowed with a
+  warning, because box's own lists hold some (`*.githubusercontent.com`).
+- `--allow … --here` is refused in the home folder and in `/`.
+- The way back: `box --disallow`, `--disallow-group`, `--unmute`, and `u`
+  on the browse screen, which undoes only what that visit changed.
+- The browse screen fits the terminal: the list gets the lines the header
+  and footer leave, and those shrink first on a small terminal.
