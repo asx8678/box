@@ -655,6 +655,23 @@ func TestGitProtection(t *testing.T) {
 		{"hooks: nested repo", profile.GitHooks, func(f *host.Fake) {
 			f.Dir(proj+"/.git/hooks").File(proj+"/.git/config", "", 0o644).Dir(proj + "/lib/.git")
 		}, ro(proj+"/.git/config", proj+"/.git/hooks", proj+"/lib/.git/hooks"), ro(proj + "/lib/.git/hooks"), ro(proj + "/.git")},
+		{"hooks: config.worktree", profile.GitHooks, func(f *host.Fake) {
+			f.Dir(proj+"/.git/hooks").File(proj+"/.git/config", "", 0o644).File(proj+"/.git/config.worktree", "", 0o644)
+		}, ro(proj+"/.git/config", proj+"/.git/config.worktree"), nil, ro(proj + "/.git")},
+		{"hooks: submodules not checked out", profile.GitHooks, func(f *host.Fake) {
+			f.Dir(proj+"/.git/hooks").File(proj+"/.git/config", "", 0o644)
+			f.File(proj+"/.git/modules/a/HEAD", "", 0o644).File(proj+"/.git/modules/a/config", "", 0o644)
+			f.File(proj+"/.git/modules/x/y/HEAD", "", 0o644).File(proj+"/.git/modules/x/y/config", "", 0o644).Dir(proj + "/.git/modules/x/y/hooks")
+			f.File(proj+"/.git/modules/a/modules/b/HEAD", "", 0o644).File(proj+"/.git/modules/a/modules/b/config", "", 0o644)
+		}, ro(proj+"/.git/modules/a/config", proj+"/.git/modules/a/hooks", proj+"/.git/modules/x/y/config",
+			proj+"/.git/modules/x/y/hooks", proj+"/.git/modules/a/modules/b/config"), ro(proj + "/.git/modules/a/hooks"), ro(proj + "/.git")},
+		{"hooks: missing commondir", profile.GitHooks, func(f *host.Fake) {
+			f.Dir(proj+"/.git/hooks").File(proj+"/.git/config", "", 0o644)
+		}, ro(proj + "/.git/commondir"), nil, ro(proj + "/.git")},
+		{"hooks: commondir elsewhere in the project", profile.GitHooks, func(f *host.Fake) {
+			f.Dir(proj+"/.git/hooks").File(proj+"/.git/config", "", 0o644).File(proj+"/.git/commondir", "../common\n", 0o644)
+			f.File(proj+"/common/config", "", 0o644)
+		}, ro(proj+"/.git/commondir", proj+"/common/config", proj+"/common/hooks"), ro(proj + "/common/hooks"), ro(proj + "/.git")},
 		{"hooks: no repo stays as it is", profile.GitHooks, func(f *host.Fake) { f.Dir(proj) }, nil, nil, ro(proj + "/.git")},
 		{"off", profile.GitOff, func(f *host.Fake) { f.Dir(proj + "/.git/hooks") }, nil, nil, ro(proj+"/.git", proj+"/.git/hooks")},
 	}
@@ -689,6 +706,81 @@ func TestGitProtection(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestMissingCommondirIsCreated(t *testing.T) {
+	f := machine()
+	f.Dir("/home/u/code/g/.git/hooks").File("/home/u/code/g/.git/config", "", 0o644)
+	f.File("/home/u/code/g/.git/modules/a/HEAD", "", 0o644)
+	p := profile.Default("mytool")
+	p.Workdir.ProtectGit = profile.GitHooks
+	in := input(t, f, p)
+	in.Workdir = "/home/u/code/g"
+	plan, err := Build(f, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []NewFile{{"/home/u/code/g/.git/commondir", ".\n"}, {"/home/u/code/g/.git/modules/a/commondir", ".\n"}}
+	if !slices.Equal(plan.CreateFiles, want) {
+		t.Errorf("CreateFiles = %v, want %v", plan.CreateFiles, want)
+	}
+	// "full" covers all of .git, so nothing is created inside it.
+	p.Workdir.ProtectGit = profile.GitFull
+	in = input(t, f, p)
+	in.Workdir = "/home/u/code/g"
+	if plan, err = Build(f, in); err != nil || len(plan.CreateFiles) != 0 {
+		t.Errorf("full: CreateFiles = %v, err %v", plan.CreateFiles, err)
+	}
+}
+
+func TestCommondirFolderIsRefused(t *testing.T) {
+	f := machine()
+	f.Dir("/home/u/code/g/.git/hooks").File("/home/u/code/g/.git/config", "", 0o644).Dir("/home/u/code/g/.git/commondir")
+	p := profile.Default("mytool")
+	p.Workdir.ProtectGit = profile.GitHooks
+	in := input(t, f, p)
+	in.Workdir = "/home/u/code/g"
+	if _, err := Build(f, in); err == nil || !strings.Contains(err.Error(), "commondir") {
+		t.Errorf("err = %v, want a refusal naming commondir", err)
+	}
+}
+
+func TestMissingWorktreeConfigIsRefused(t *testing.T) {
+	f := machine()
+	f.Dir("/home/u/code/g/.git/hooks").File("/home/u/code/g/.git/config", "[extensions]\n\tworktreeConfig = true\n", 0o644)
+	p := profile.Default("mytool")
+	p.Workdir.ProtectGit = profile.GitHooks
+	in := input(t, f, p)
+	in.Workdir = "/home/u/code/g"
+	if _, err := Build(f, in); err == nil || !strings.Contains(err.Error(), "config.worktree") {
+		t.Errorf("err = %v, want a refusal naming config.worktree", err)
+	}
+}
+
+func TestWorktreeConfigIsReadFromGitConfig(t *testing.T) {
+	for config, on := range map[string]bool{
+		"[extensions]\n\tworktreeConfig = true\n":                         true,
+		"[Extensions]\n\tWORKTREECONFIG=yes ; really\n":                   true,
+		"[extensions]\n\tworktreeConfig\n":                                true,
+		"[core]\n\tbare = false\n[extensions]\n\tworktreeConfig = 1\n":    true,
+		"[extensions]\n\tworktreeConfig = false\n":                        false,
+		"[extensions]\n\tworktreeConfig = true\n\tworktreeConfig = off\n": false,
+		"# worktreeConfig = true\n[core]\n\tbare = false\n":               false,
+		"[extensions]\n\t; worktreeConfig = true\n":                       false,
+		"[alias]\n\tworktreeConfig = true\n":                              false,
+		"[extensions \"x\"]\n\tworktreeConfig = true\n":                   false,
+	} {
+		f := machine()
+		f.Dir("/home/u/code/g/.git/hooks").File("/home/u/code/g/.git/config", config, 0o644)
+		p := profile.Default("mytool")
+		p.Workdir.ProtectGit = profile.GitHooks
+		in := input(t, f, p)
+		in.Workdir = "/home/u/code/g"
+		_, err := Build(f, in)
+		if refused := err != nil && strings.Contains(err.Error(), "config.worktree"); refused != on {
+			t.Errorf("%q: refused=%v (err %v), want %v", config, refused, err, on)
+		}
 	}
 }
 

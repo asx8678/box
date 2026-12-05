@@ -94,6 +94,9 @@ type Plan struct {
 	// Create lists the program's own folders (and the private home) that
 	// don't exist yet; they are created with mode 0700 before exec.
 	Create []string
+	// CreateFiles are files box writes before exec when they don't exist,
+	// so that they can be mounted read-only.
+	CreateFiles []NewFile
 	// Filter is the seccomp filter passed to bwrap, if Filter.Any().
 	Filter    Filter
 	SeccompFD int // the fd carrying the filter; exec sets the real one
@@ -112,6 +115,11 @@ type Plan struct {
 	FlushInput bool
 	// Notes are things the user should know about this sandbox.
 	Notes []string
+}
+
+// NewFile is a file box creates on the host before the run.
+type NewFile struct {
+	Path, Data string
 }
 
 // usrMerged are top-level folders that are symlinks into /usr on most
@@ -252,14 +260,15 @@ func Build(h host.Host, in Input) (*Plan, error) {
 	}
 
 	plan := &Plan{
-		Mounts:   b.mounts,
-		Chdir:    wd,
-		Command:  command,
-		InfoFD:   DryRunInfoFD,
-		Create:   b.create,
-		Landlock: p.Sandbox.Landlock && network == profile.NetOn,
-		Network:  network,
-		Notes:    b.notes,
+		Mounts:      b.mounts,
+		Chdir:       wd,
+		Command:     command,
+		InfoFD:      DryRunInfoFD,
+		Create:      b.create,
+		CreateFiles: b.createFiles,
+		Landlock:    p.Sandbox.Landlock && network == profile.NetOn,
+		Network:     network,
+		Notes:       b.notes,
 	}
 	if network == profile.NetRestricted {
 		plan.Allowed = p.Allowed()
@@ -315,12 +324,13 @@ func (plan *Plan) flags(in Input, shareNet bool) {
 }
 
 type builder struct {
-	h       host.Host
-	prot    profile.Protected
-	mounts  []Mount
-	create  []string
-	rwRoots []string // host folders the program can write, same path inside
-	notes   []string // things the user should know, printed before the run
+	h           host.Host
+	prot        profile.Protected
+	mounts      []Mount
+	create      []string
+	createFiles []NewFile
+	rwRoots     []string // host folders the program can write, same path inside
+	notes       []string // things the user should know, printed before the run
 }
 
 func (b *builder) add(k Kind, src, dest string) {
@@ -654,11 +664,115 @@ func (b *builder) protectRepo(wd, dot string, mode profile.GitMode) error {
 		b.readOnly(gitDir)
 		return nil
 	}
-	for _, name := range []string{"config", "hooks"} {
+	return b.protectGitFiles(wd, gitDir, 0)
+}
+
+// protectCommonDir keeps gitDir's commondir file read-only. Git reads
+// config and hooks from the folder it names, so a program that could write
+// it would point git at a config of its own. A missing one is created
+// naming the git folder itself, which is what git assumes without it; one
+// naming another folder in the project gets that folder protected too.
+func (b *builder) protectCommonDir(wd, gitDir string, depth int) error {
+	p := filepath.Join(gitDir, "commondir")
+	fi, err := b.h.Lstat(p)
+	switch {
+	case err != nil:
+		if !b.mounted(p) {
+			b.createFiles = append(b.createFiles, NewFile{p, ".\n"})
+			b.add(ROBind, p, p)
+		}
+		return nil
+	case !fi.Mode().IsRegular():
+		return fmt.Errorf("%s is not a regular file; refusing to guess what it protects", p)
+	}
+	b.readOnly(p)
+	data, err := b.h.ReadFile(p)
+	if err != nil {
+		return err
+	}
+	target := strings.TrimSpace(string(data))
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(gitDir, target)
+	}
+	common, err := profile.Canonical(b.h, target)
+	if err != nil {
+		return err
+	}
+	if common == gitDir || !profile.Within(common, wd) || depth >= modulesDepth {
+		return nil // outside the project: not in the box unless the profile lists it
+	}
+	return b.protectGitFiles(wd, common, depth+1)
+}
+
+// mounted reports whether something is mounted exactly at path.
+func (b *builder) mounted(path string) bool {
+	return slices.ContainsFunc(b.mounts, func(m Mount) bool { return m.Dest == path })
+}
+
+// worktreeConfigOn reports whether a git config file turns on
+// extensions.worktreeConfig, which makes git read config.worktree. The last
+// setting wins, as in git. A file that includes others counts as on: box
+// doesn't follow them, and wrongly refusing costs one touch.
+func worktreeConfigOn(config string) bool {
+	on, section := false, ""
+	for _, line := range strings.Split(config, "\n") {
+		if i := strings.IndexAny(line, "#;"); i >= 0 {
+			line = line[:i]
+		}
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "[") {
+			end := strings.Index(line, "]")
+			if end < 0 {
+				continue
+			}
+			section = strings.ToLower(strings.TrimSpace(line[1:end]))
+			if section == "include" || strings.HasPrefix(section, "includeif") {
+				return true
+			}
+			line = strings.TrimSpace(line[end+1:]) // a setting may follow on the same line
+		}
+		if section != "extensions" || line == "" {
+			continue
+		}
+		key, value, hasValue := strings.Cut(line, "=")
+		if strings.ToLower(strings.TrimSpace(key)) != "worktreeconfig" {
+			continue
+		}
+		switch strings.ToLower(strings.Trim(strings.TrimSpace(value), "\"")) {
+		case "true", "yes", "on", "1":
+			on = true
+		case "":
+			on = !hasValue // a bare name means true; "name =" means false
+		default:
+			on = false
+		}
+	}
+	return on
+}
+
+// modulesDepth bounds how deeply submodules of submodules are followed.
+const modulesDepth = 8
+
+// protectGitFiles keeps one git folder's code-running files read-only:
+// commondir, config, config.worktree (read when extensions.worktreeConfig
+// is on) and hooks, then those of every submodule under modules/, checked
+// out or not.
+func (b *builder) protectGitFiles(wd, gitDir string, depth int) error {
+	if err := b.protectCommonDir(wd, gitDir, depth); err != nil {
+		return err
+	}
+	if _, err := b.h.Lstat(filepath.Join(gitDir, "config.worktree")); err != nil {
+		if data, err := b.h.ReadFile(filepath.Join(gitDir, "config")); err == nil && worktreeConfigOn(string(data)) {
+			return fmt.Errorf("%s turns on extensions.worktreeConfig but has no config.worktree, which the program "+
+				"could create; create it (touch %s) and run box again", filepath.Join(gitDir, "config"),
+				filepath.Join(gitDir, "config.worktree"))
+		}
+	}
+	for _, name := range []string{"config", "config.worktree", "hooks"} {
 		p := filepath.Join(gitDir, name)
 		fi, err := b.h.Lstat(p)
 		if err != nil {
-			if name == "hooks" {
+			if name == "hooks" && !b.mounted(p) {
 				// Otherwise the program could create it and add a hook.
 				b.create = append(b.create, p)
 				b.add(ROBind, p, p)
@@ -669,6 +783,33 @@ func (b *builder) protectRepo(wd, dot string, mode profile.GitMode) error {
 			return fmt.Errorf("%s is a symlink; refusing to guess what it protects", p)
 		}
 		b.readOnly(p)
+	}
+	if depth < modulesDepth {
+		return b.protectModules(wd, filepath.Join(gitDir, "modules"), depth)
+	}
+	return nil
+}
+
+// protectModules finds the git folders under a modules folder: a submodule
+// named a/b lives in modules/a/b, recognised by its HEAD file.
+func (b *builder) protectModules(wd, dir string, depth int) error {
+	entries, err := b.h.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		p := filepath.Join(dir, e.Name())
+		if _, err := b.h.Lstat(filepath.Join(p, "HEAD")); err == nil {
+			err = b.protectGitFiles(wd, p, depth+1)
+		} else {
+			err = b.protectModules(wd, p, depth+1)
+		}
+		if err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -126,3 +126,27 @@ func TestCovering(t *testing.T) {
 		t.Error("nothing covers /etc")
 	}
 }
+
+func TestPrepareCreatesFilesOnlyWhenMissing(t *testing.T) {
+	root := realDir(t)
+	path := filepath.Join(root, "commondir")
+	plan := &Plan{CreateFiles: []NewFile{{path, ".\n"}}}
+	if err := Prepare(plan); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != ".\n" {
+		t.Errorf("contents %q", got)
+	}
+	// One that appeared since the plan was made isn't box's: refuse it.
+	if err := Prepare(plan); err == nil {
+		t.Error("an existing file was accepted")
+	}
+	os.Remove(path)
+	os.Symlink(filepath.Join(root, "elsewhere"), path)
+	if err := Prepare(plan); err == nil {
+		t.Error("a symlink was followed")
+	}
+	if _, err := os.Lstat(filepath.Join(root, "elsewhere")); err == nil {
+		t.Error("the symlink's target was created")
+	}
+}

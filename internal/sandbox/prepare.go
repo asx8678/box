@@ -10,8 +10,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Prepare runs just before exec. It creates the program's missing folders,
-// then creates every mount point that lies inside a read-write mount itself,
+// Prepare runs just before exec. It creates the program's missing folders
+// and the files box mounts read-only that didn't exist, then creates every mount point that lies inside a read-write mount itself,
 // refusing symlinks on the way.
 //
 // Why: bwrap creates missing mount points, and before bubblewrap 0.12
@@ -22,6 +22,19 @@ func Prepare(plan *Plan) error {
 	for _, dir := range plan.Create {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err
+		}
+	}
+	for _, f := range plan.CreateFiles {
+		// It didn't exist when the plan was made. If it does now, something
+		// else wrote it, and box would mount contents it never checked.
+		fd, err := unix.Open(f.Path, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o644)
+		if err != nil {
+			return fmt.Errorf("creating %s: %w", f.Path, err)
+		}
+		_, err = unix.Write(fd, []byte(f.Data))
+		unix.Close(fd)
+		if err != nil {
+			return fmt.Errorf("creating %s: %w", f.Path, err)
 		}
 	}
 	for i, m := range plan.Mounts {
