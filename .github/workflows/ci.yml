@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     strategy:
@@ -15,21 +18,27 @@ jobs:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
         with:
-          go-version: "1.27"
-      - name: Install bubblewrap
-        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+          go-version-file: go.mod
+      - name: Install prerequisites
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap curl python3
       # Ubuntu's AppArmor blocks unprivileged user namespaces; bubblewrap's
       # own CI does the same (containers/bubblewrap#728).
       - name: Allow user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Vet
+      - name: Vet and check formatting
         run: make vet
       - name: Unit tests
         run: go test -count=1 -race $(go list ./... | grep -v /test/e2e)
-      - name: box --doctor
-        run: go run . --doctor
-      # Verbose, and failing instead of skipping, so the log shows every
-      # end-to-end result, including the Ctrl+C decision (plan B3).
+      - name: Build and verify the native release binary
+        run: |
+          arch="$(go env GOARCH)"
+          make build
+          mv bin/box "bin/box-linux-$arch"
+          echo "BOX_E2E_BINARY=$PWD/bin/box-linux-$arch" >> "$GITHUB_ENV"
+          echo "BOX_ARCH=$arch" >> "$GITHUB_ENV"
+          "bin/box-linux-$arch" --doctor
+          make install PREFIX="$RUNNER_TEMP/install path"
+          cmp "bin/box-linux-$arch" "$RUNNER_TEMP/install path/bin/box"
       - name: End-to-end tests
         env:
           BOX_E2E_REQUIRED: "1"
@@ -39,10 +48,33 @@ jobs:
       # Run annotations are public, unlike logs: put the failures in one, so
       # they can be read without signing in.
       - name: Report end-to-end failures
-        if: failure()
+        if: failure() && hashFiles('e2e.log') != ''
         run: |
           grep -E -- '--- FAIL|_test\.go:[0-9]+:|panic:|^FAIL' e2e.log | head -80 |
             sed 's/%/%25/g' | awk 'BEGIN{ORS="%0A"} {print}' | sed 's/^/::error title=e2e failures::/'
           echo
-      - name: Build
-        run: make build-linux
+      - uses: actions/upload-artifact@v4
+        with:
+          name: box-linux-${{ env.BOX_ARCH }}
+          path: bin/box-linux-${{ env.BOX_ARCH }}
+          if-no-files-found: error
+
+  package:
+    needs: test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: box-linux-*
+          merge-multiple: true
+      - name: Checksum the two tested executables
+        run: |
+          sha256sum box-linux-amd64 box-linux-arm64 > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: box-${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+          path: |
+            box-linux-amd64
+            box-linux-arm64
+            SHA256SUMS

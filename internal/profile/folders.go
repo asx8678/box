@@ -28,6 +28,10 @@ func FoldersPath(d Dirs) string {
 // the memory, not every command; one owned or writable by someone else is
 // still refused.
 func LoadFolders(path string) (*Folders, error) {
+	return loadFolders(path, false)
+}
+
+func loadFolders(path string, locked bool) (*Folders, error) {
 	f := &Folders{path: path, Entries: map[string]map[string]string{}}
 	if _, err := os.Lstat(path); os.IsNotExist(err) {
 		return f, nil
@@ -40,6 +44,16 @@ func LoadFolders(path string) (*Folders, error) {
 		err = fmt.Errorf("unknown key %s", md.Undecoded()[0])
 	}
 	if err != nil {
+		// Re-read under the writers' lock before moving a damaged file.
+		// Another process may have repaired or replaced it in the meantime.
+		if !locked {
+			unlock, err := lockConfig(filepath.Dir(path))
+			if err != nil {
+				return nil, err
+			}
+			defer unlock()
+			return loadFolders(path, true)
+		}
 		if rerr := os.Rename(path, path+".bad"); rerr != nil {
 			return nil, fmt.Errorf("%s: %w", path, err)
 		}
@@ -79,12 +93,22 @@ func (f *Folders) Uses(program string) map[string]int {
 
 // Forget drops program from every folder.
 func (f *Folders) Forget(program string) {
+	f.forget(program, "")
+}
+
+func (f *Folders) forget(program, name string) bool {
+	changed := false
 	for folder, progs := range f.Entries {
+		if used, ok := progs[program]; !ok || name != "" && used != name {
+			continue
+		}
+		changed = true
 		delete(progs, program)
 		if len(progs) == 0 {
 			delete(f.Entries, folder)
 		}
 	}
+	return changed
 }
 
 // Save writes folder memory atomically.
@@ -94,4 +118,59 @@ func (f *Folders) Save() error {
 		return err
 	}
 	return WriteAtomic(f.path, buf.Bytes())
+}
+
+// Remember updates just this run's entry. The snapshot used to choose a
+// profile may have been read long before the editor or picker closed.
+func Remember(d Dirs, folder, program, name string) error {
+	unlock, err := lockConfig(d.Config)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	// A concurrent reset may have removed the chosen profile.
+	if _, err := os.Lstat(Path(d, program, name)); err != nil {
+		return err
+	}
+	f, err := loadFolders(FoldersPath(d), true)
+	if err != nil {
+		return err
+	}
+	if current, ok := f.Get(folder, program); ok && current == name {
+		return nil
+	}
+	f.Set(folder, program, name)
+	return f.Save()
+}
+
+// Reset removes one profile, or all of program's profiles when name is
+// empty, and forgets only the corresponding entries. It never removes homes.
+func Reset(d Dirs, program, name string) error {
+	if !ValidName(program) || name != "" && !ValidName(name) {
+		return fmt.Errorf("invalid program or profile name %q/%q", program, name)
+	}
+	unlock, err := lockConfig(d.Config)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	f, err := loadFolders(FoldersPath(d), true)
+	if err != nil {
+		return err
+	}
+	if name == "" {
+		err = os.RemoveAll(filepath.Join(d.Config, "profiles", program))
+	} else {
+		err = os.Remove(Path(d, program, name))
+		if os.IsNotExist(err) {
+			return fmt.Errorf("%s has no profile %q", program, name)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if f.forget(program, name) {
+		return f.Save()
+	}
+	return nil
 }

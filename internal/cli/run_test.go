@@ -188,3 +188,50 @@ func TestCheckPathRefusesTheWholeHome(t *testing.T) {
 		t.Errorf("~/code: %v", err)
 	}
 }
+
+func TestEmptyFlagsFailBeforeDispatch(t *testing.T) {
+	for _, key := range []string{"-p", "-n", "--delete-profile", "--allow", "--allow-group", "--disallow", "--disallow-group", "--unmute"} {
+		for _, args := range [][]string{
+			{key, "", "tool"}, {key + "=", "tool"}, {key, "  ", "tool"},
+			{key, "", key, "valid", "tool"},
+		} {
+			var out, stderr bytes.Buffer
+			if code := Run(args, &out, &stderr); code != ExitBox || !strings.Contains(stderr.String(), "non-empty") || out.Len() != 0 {
+				t.Errorf("%q: exit %d, stdout %q, stderr %q", args, code, out.String(), stderr.String())
+			}
+		}
+	}
+	for _, args := range [][]string{
+		{"-r", "-p", "", "tool"}, {"-r", "-e", "tool"}, {"--doctor", "--net-log"},
+		{"--list", "--allow", "example.com", "tool"}, {"--blocked", "-p", "profile"},
+		{"--delete-profile", "web", "-r", "tool"}, {"--delete-profile", "../", "tool"},
+		{"--delete-profile", "web", "--dry-run", "tool"}, {"--list", "tool"},
+	} {
+		if _, _, err := parse(args); err == nil {
+			t.Errorf("accepted incompatible flags: %q", args)
+		}
+	}
+	_, rest, err := parse([]string{"tool", "--allow", ""})
+	if err != nil || len(rest) != 3 || rest[2] != "" {
+		t.Fatalf("a program's own empty argument must survive: %q, %v", rest, err)
+	}
+}
+
+func TestChooseExplicitRememberedAndMissing(t *testing.T) {
+	d, wd := netHome(t)
+	folders, err := profile.LoadFolders(profile.FoldersPath(d))
+	if err != nil {
+		t.Fatal(err)
+	}
+	saveProfile(t, d, "tool", "offline", nil)
+	saveProfile(t, d, "tool", "online", nil)
+	folders.Set(wd, "tool", "offline")
+	for _, tc := range []struct{ requested, want string }{
+		{"", "offline"}, {"online", "online"}, {"missing", ""},
+	} {
+		sel, err := choose(d, folders, options{profile: tc.requested, noTUI: true}, "tool", wd)
+		if (err != nil) != (tc.want == "") || sel.name != tc.want || sel.edit || sel.picked {
+			t.Errorf("requested %q: selection %+v, error %v", tc.requested, sel, err)
+		}
+	}
+}

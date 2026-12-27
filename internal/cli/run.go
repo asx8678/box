@@ -26,6 +26,7 @@ const ExitBox = 125
 const usage = `usage: box [flags] <program> [program args...]
        box -l | --list
        box -r [-y] <program>
+       box --delete-profile NAME [-y] <program>
        box --blocked [--here] [program]
        box --allow HOST <program> | box --allow HOST --here
        box --disallow HOST <program> | box --disallow HOST --here
@@ -40,11 +41,13 @@ program untouched.
   -e           edit the profile that would be used, then run
   --net        network on for this run only
   --no-net     network off for this run only
-  --dry-run    print the bwrap command instead of running it
+  --dry-run    preview the launch plan instead of running it
   --no-tui     never open the TUI; fail if a choice is needed
   -l, --list   list programs and their profiles
   -r           reset: delete the program's profiles and folder memory
-  -y           with -r: don't ask for confirmation (keeps the private home)
+  --delete-profile NAME
+               delete just this profile and its folder selections
+  -y           with -r or --delete-profile: skip confirmation and keep private homes
   --doctor     check bubblewrap and this machine, then exit
   --net-log    show what restricted networks allowed and blocked lately
   --blocked    browse the hosts restricted networks blocked lately, and allow
@@ -78,6 +81,7 @@ type options struct {
 	dryRun, noTUI, doctor bool
 	version, help, netLog bool
 	list, reset, yes      bool
+	deleteProfile         string
 	edit                  bool
 	allow, allowGroup     string
 	disallow              string
@@ -89,8 +93,20 @@ func parse(args []string) (options, []string, error) {
 	var o options
 	fs := flag.NewFlagSet("box", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	fs.StringVar(&o.profile, "p", "", "")
-	fs.StringVar(&o.newProfile, "n", "", "")
+	// Validate at parse time, including repeated flags. An explicitly empty
+	// option must never turn a management command into a program launch.
+	required := func(name string, dst *string) {
+		fs.Func(name, "", func(value string) error {
+			if strings.TrimSpace(value) == "" {
+				return errors.New("a non-empty value is required")
+			}
+			*dst = value
+			return nil
+		})
+	}
+	required("p", &o.profile)
+	required("n", &o.newProfile)
+	required("delete-profile", &o.deleteProfile)
 	fs.BoolVar(&o.net, "net", false, "")
 	fs.BoolVar(&o.noNet, "no-net", false, "")
 	fs.BoolVar(&o.dryRun, "dry-run", false, "")
@@ -105,11 +121,11 @@ func parse(args []string) (options, []string, error) {
 	fs.BoolVar(&o.reset, "r", false, "")
 	fs.BoolVar(&o.yes, "y", false, "")
 	fs.BoolVar(&o.edit, "e", false, "")
-	fs.StringVar(&o.allow, "allow", "", "")
-	fs.StringVar(&o.allowGroup, "allow-group", "", "")
-	fs.StringVar(&o.disallow, "disallow", "", "")
-	fs.StringVar(&o.disallowGroup, "disallow-group", "", "")
-	fs.StringVar(&o.unmute, "unmute", "", "")
+	required("allow", &o.allow)
+	required("allow-group", &o.allowGroup)
+	required("disallow", &o.disallow)
+	required("disallow-group", &o.disallowGroup)
+	required("unmute", &o.unmute)
 	fs.BoolVar(&o.blocked, "blocked", false, "")
 	fs.BoolVar(&o.here, "here", false, "")
 	if err := fs.Parse(args); err != nil {
@@ -121,26 +137,31 @@ func parse(args []string) (options, []string, error) {
 			changing++
 		}
 	}
+	commands := changing
+	for _, enabled := range []bool{o.help, o.version, o.doctor, o.list, o.netLog, o.blocked, o.reset, o.deleteProfile != ""} {
+		if enabled {
+			commands++
+		}
+	}
 	switch {
-	case changing > 1:
-		return o, nil, errors.New("--allow, --allow-group, --disallow, --disallow-group and --unmute go one at a time")
-	case o.blocked && changing > 0:
-		return o, nil, errors.New("--blocked can't be combined with --allow, --disallow or --unmute")
+	case commands > 1:
+		return o, nil, errors.New("choose one box command at a time")
+	case commands > 0 && (o.newProfile != "" || o.edit || o.dryRun || o.net || o.noNet):
+		return o, nil, errors.New("-n, -e, --dry-run, --net and --no-net only apply when launching a program")
+	case o.profile != "" && commands > 0 && (changing == 0 || o.unmute != "" || o.here):
+		return o, nil, errors.New("-p only selects a profile for a launch or a profile network change")
+	case (o.doctor || o.list || o.netLog || o.version) && fs.NArg() != 0:
+		return o, nil, errors.New("this command takes no program or arguments")
 	case o.here && (o.unmute != "" || !o.blocked && changing == 0):
 		return o, nil, errors.New("--here only goes with --allow, --allow-group, --disallow, --disallow-group or --blocked")
-	case (o.blocked || changing > 0) && (o.newProfile != "" || o.edit || o.reset || o.dryRun || o.net || o.noNet):
-		return o, nil, errors.New("--allow, --disallow, --unmute and --blocked can't be combined with -n, -e, -r, --dry-run, --net or --no-net")
-	case o.here && o.profile != "":
-		return o, nil, errors.New("--here is for the folder, whatever the profile: leave -p out")
+	case o.deleteProfile != "" && !profile.ValidName(o.deleteProfile):
+		return o, nil, fmt.Errorf("invalid profile name %q", o.deleteProfile)
 	}
 	if o.edit && (o.newProfile != "" || o.noTUI) {
 		return o, nil, errors.New("-e can't be combined with -n or --no-tui")
 	}
-	if o.yes && !o.reset {
-		return o, nil, errors.New("-y only goes with -r")
-	}
-	if o.reset && (o.profile != "" || o.newProfile != "" || o.dryRun) {
-		return o, nil, errors.New("-r can't be combined with -p, -n or --dry-run")
+	if o.yes && !o.reset && o.deleteProfile == "" {
+		return o, nil, errors.New("-y only goes with -r or --delete-profile")
 	}
 	if o.net && o.noNet {
 		return o, nil, errors.New("--net and --no-net can't be used together")
@@ -152,7 +173,8 @@ func parse(args []string) (options, []string, error) {
 }
 
 // Run executes box with args (without argv[0]) and returns the exit code.
-// On success it doesn't return: box is replaced by bwrap.
+// Direct launches replace box with bwrap. Restricted launches return after
+// the program exits and the proxy shuts down.
 func Run(args []string, stdout, stderr io.Writer) int {
 	// Colours: BOX_THEME fixes the palette; otherwise each screen asks the
 	// terminal for its background. A wrong value only costs that choice.
@@ -198,11 +220,11 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return allow(h, dirs, o, rest, stdout, stderr)
 	case o.disallow != "" || o.disallowGroup != "" || o.unmute != "":
 		return disallow(h, dirs, o, rest, stdout, stderr)
-	case o.reset:
+	case o.reset || o.deleteProfile != "":
 		if len(rest) != 1 {
-			return fail(stderr, errors.New("usage: box -r [-y] <program>"))
+			return fail(stderr, errors.New("usage: box -r [-y] <program> or box --delete-profile NAME [-y] <program>"))
 		}
-		return reset(dirs, rest[0], o.yes, stdout, stderr)
+		return reset(dirs, rest[0], o, stdout, stderr)
 	}
 	if len(rest) == 0 {
 		fmt.Fprint(stderr, usage)
@@ -296,10 +318,22 @@ func run(h host.Host, dirs profile.Dirs, o options, name string, args []string, 
 		return ExitBox, err
 	}
 	name, p := sel.name, sel.profile
+	var original *profile.Profile
+	saveOnly := false
 	if sel.edit {
-		if name, p, err = r.edit(sel); err != nil {
+		if !sel.isNew {
+			original = profile.Snapshot(p)
+		}
+		res, err := r.edit(sel, o.dryRun)
+		if err != nil {
 			return ExitBox, err
 		}
+		name, p, saveOnly = res.Name, res.Profile, res.SaveOnly
+		if name != sel.name {
+			original = nil // save under a new name, never overwrite an existing one
+		}
+		// Shared settings may have changed while the editor was open.
+		r.sharedRead = false
 	} else if o.newProfile != "" {
 		if s := profile.Suggest(h, dirs.Home, p); len(s) > 0 {
 			fmt.Fprintf(stderr, "box: folders named after %s that the profile doesn't mount: %s\n"+
@@ -316,8 +350,12 @@ func run(h host.Host, dirs profile.Dirs, o options, name string, args []string, 
 	// valid. One saved in the editor is saved under --dry-run too: the user
 	// pressed Save.
 	if sel.edit || (sel.isNew && !o.dryRun) {
-		if err := profile.Save(profile.Path(dirs, r.prog.Name, name), p); err != nil {
+		if err := profile.SaveEdited(dirs, name, p, original); err != nil {
 			return ExitBox, err
+		}
+		if saveOnly {
+			fmt.Fprintf(stderr, "box: saved profile %s; nothing ran\n", name)
+			return 0, nil
 		}
 		if o.dryRun {
 			fmt.Fprintf(stderr, "box: saved profile %s; nothing ran (--dry-run)\n", name)
@@ -338,8 +376,7 @@ func run(h host.Host, dirs profile.Dirs, o options, name string, args []string, 
 	if err := sandbox.Prepare(plan); err != nil {
 		return ExitBox, err
 	}
-	folders.Set(r.wd, r.prog.Name, name)
-	if err := folders.Save(); err != nil {
+	if err := profile.Remember(dirs, r.wd, r.prog.Name, name); err != nil {
 		return ExitBox, err
 	}
 	// Say what starts and how, when a person is watching: on a terminal,
@@ -407,11 +444,12 @@ func (r *runner) plan(p profile.Profile, name string) (*sandbox.Plan, error) {
 }
 
 // edit opens the profile editor on the selection and returns what was saved.
-func (r *runner) edit(sel selection) (string, profile.Profile, error) {
+func (r *runner) edit(sel selection, dryRun bool) (tui.Result, error) {
 	// For display only: a mistake in the shared settings is reported when
 	// the sandbox is planned.
 	shared, _ := r.sharedNet()
 	res, err := tui.Edit(tui.Options{
+		DryRun:     dryRun,
 		Profile:    sel.profile,
 		Name:       sel.name,
 		New:        sel.isNew,
@@ -437,9 +475,9 @@ func (r *runner) edit(sel selection) (string, profile.Profile, error) {
 		},
 	})
 	if errors.Is(err, tui.ErrCancelled) {
-		return "", profile.Profile{}, errors.New("cancelled; nothing was saved or run")
+		return tui.Result{}, errors.New("cancelled; nothing was saved or run")
 	}
-	return res.Name, res.Profile, err
+	return res, err
 }
 
 // selection is the profile to run and whether the editor opens first.
@@ -514,7 +552,7 @@ func choose(dirs profile.Dirs, folders *profile.Folders, o options, program, wd 
 				return selection{}, fmt.Errorf("%s has several profiles (%s) and none is remembered for this folder; pick one with -p NAME",
 					program, strings.Join(names, ", "))
 			}
-			picked, err := pick(dirs, folders, program, names)
+			picked, err := pick(dirs, folders, program, names, o)
 			if err != nil {
 				return selection{}, err
 			}
@@ -536,7 +574,7 @@ func choose(dirs profile.Dirs, folders *profile.Folders, o options, program, wd 
 }
 
 // pick shows the profile picker with a one-line summary of each profile.
-func pick(dirs profile.Dirs, folders *profile.Folders, program string, names []string) (string, error) {
+func pick(dirs profile.Dirs, folders *profile.Folders, program string, names []string, o options) (string, error) {
 	used := folders.Uses(program)
 	var choices []tui.Choice
 	for _, n := range names {
@@ -546,7 +584,7 @@ func pick(dirs profile.Dirs, folders *profile.Folders, program string, names []s
 		}
 		choices = append(choices, tui.Choice{Name: n, Detail: detail})
 	}
-	name, err := tui.Pick(fmt.Sprintf("box · %s · which profile?", program), choices)
+	name, err := tui.PickFor(program, choices, o.edit, o.dryRun)
 	if errors.Is(err, tui.ErrCancelled) {
 		return "", errors.New("cancelled; nothing was run")
 	}

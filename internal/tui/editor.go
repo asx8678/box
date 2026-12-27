@@ -24,6 +24,7 @@ type Options struct {
 	Profile   profile.Profile
 	Name      string    // profile name to start with
 	New       bool      // creating a profile: the name must not exist yet
+	DryRun    bool      // the caller will print the command instead of running it
 	Workdir   string    // shown in the header
 	Home      string    // for displaying and completing "~/" paths
 	Suggested []string  // program folders to offer, unticked ("~/…")
@@ -52,8 +53,9 @@ type Blocked struct {
 
 // Result is what the user chose.
 type Result struct {
-	Profile profile.Profile
-	Name    string
+	Profile  profile.Profile
+	Name     string
+	SaveOnly bool // save without running the program or printing the command
 }
 
 // ErrCancelled is returned by Edit when the user leaves without saving.
@@ -116,7 +118,7 @@ type editor struct {
 	armed    bool // Esc was pressed once with unsaved changes
 
 	preview   bool
-	pvSave    bool // the preview's focus is on Save & run, not Back
+	pvFocus   int // Back, Save only, Save & run
 	view      viewport.Model
 	top       int     // first body line on screen
 	lastFocus string  // the focus at the last draw, to scroll it into view once
@@ -367,8 +369,10 @@ func (e *editor) activate(id string) tea.Cmd {
 		e.openPreview()
 	case "cancel":
 		return e.cancel()
+	case "save-only":
+		return e.save(true)
 	case "save":
-		return e.save()
+		return e.save(false)
 	}
 	return nil
 }
@@ -378,13 +382,13 @@ func (e *editor) activate(id string) tea.Cmd {
 func (e *editor) cancel() tea.Cmd {
 	if e.dirty() && !e.armed {
 		e.armed = true
-		e.setNote(true, "You have unsaved changes. Press esc or Cancel again to discard them, or ctrl+s to save.")
+		e.setNote(true, "You have unsaved changes. Press esc or Cancel again to discard them, or choose Save only.")
 		return nil
 	}
 	return tea.Quit
 }
 
-func (e *editor) save() tea.Cmd {
+func (e *editor) save(only bool) tea.Cmd {
 	name := strings.TrimSpace(e.name.Value())
 	e.preview = false
 	switch {
@@ -398,7 +402,7 @@ func (e *editor) save() tea.Cmd {
 			e.msg = err.Error()
 			return nil
 		}
-		e.result = &Result{Profile: p, Name: name}
+		e.result = &Result{Profile: p, Name: name, SaveOnly: only}
 		return tea.Quit
 	}
 	return e.setFocus("name")
@@ -412,7 +416,7 @@ func (e *editor) openPreview() {
 	}
 	e.view.SetContent(out)
 	e.view.GotoTop()
-	e.preview, e.pvSave = true, false
+	e.preview, e.pvFocus = true, 0
 }
 
 func (e *editor) openInput(kind string) tea.Cmd {
@@ -529,7 +533,6 @@ func (e *editor) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if _, ok := msg.(tea.WindowSizeMsg); ok {
 			e.view.SetWidth(layoutWidth(e.width) - 2)
-			e.view.SetHeight(max(3, e.height-9))
 			e.input.SetWidth(layoutWidth(e.width) - 16)
 		}
 		return e, nil
@@ -580,12 +583,14 @@ func (e *editor) key(msg tea.KeyPressMsg) tea.Cmd {
 		case "esc", "q", "backspace":
 			e.preview = false
 		case "ctrl+s":
-			return e.save()
-		case "tab", "shift+tab", "left", "right":
-			e.pvSave = !e.pvSave
+			return e.save(false)
+		case "tab", "right":
+			e.pvFocus = (e.pvFocus + 1) % 3
+		case "shift+tab", "left":
+			e.pvFocus = (e.pvFocus + 2) % 3
 		case "enter", "space":
-			if e.pvSave {
-				return e.save()
+			if e.pvFocus != 0 {
+				return e.save(e.pvFocus == 1)
 			}
 			e.preview = false
 		default:
@@ -606,7 +611,7 @@ func (e *editor) key(msg tea.KeyPressMsg) tea.Cmd {
 			if !e.flushInput() {
 				return nil
 			}
-			return e.save()
+			return e.save(false)
 		}
 		var cmd tea.Cmd
 		e.input, cmd = e.input.Update(msg)
@@ -615,7 +620,7 @@ func (e *editor) key(msg tea.KeyPressMsg) tea.Cmd {
 	}
 	switch k {
 	case "ctrl+s":
-		return e.save()
+		return e.save(false)
 	case "tab", "down":
 		return e.move(1)
 	case "shift+tab", "up":
@@ -625,7 +630,7 @@ func (e *editor) key(msg tea.KeyPressMsg) tea.Cmd {
 	}
 	if e.focus == "name" {
 		if k == "enter" {
-			return e.save()
+			return e.save(false)
 		}
 		var cmd tea.Cmd
 		e.name, cmd = e.name.Update(msg)
@@ -656,8 +661,10 @@ func (e *editor) click(id string) tea.Cmd {
 		switch id {
 		case "pv:back":
 			e.preview = false
+		case "pv:save-only":
+			return e.save(true)
 		case "pv:save":
-			return e.save()
+			return e.save(false)
 		}
 		return nil
 	}
@@ -675,7 +682,7 @@ func (e *editor) click(id string) tea.Cmd {
 		return nil
 	}
 	if e.inputKind != "" {
-		if id == "save" || id == "preview" {
+		if id == "save" || id == "save-only" || id == "preview" {
 			if !e.flushInput() {
 				return nil
 			}
@@ -995,14 +1002,39 @@ func (e *editor) footer(w int) []line {
 		text = text[:2]
 	}
 	ls = append(ls, text...)
-	buttons := line{
-		e.button("preview", "Preview", secondary), txt("  "),
-		e.button("cancel", "Cancel", secondary), txt("  "),
-		e.button("save", "▶ Save & run", primary), txt(" "),
-	}
-	ls = append(ls, line{}, rightAlign(buttons, w), line{})
+	ls = append(ls, line{})
+	ls = append(ls, buttonRows(w,
+		e.button("preview", "Preview", secondary),
+		e.button("cancel", "Cancel", secondary),
+		e.button("save-only", "Save only", secondary),
+		e.button("save", e.saveLabel(), primary),
+	)...)
+	ls = append(ls, line{})
 	return append(ls, hints(w, "tab/↑↓", "move", "space", "toggle", "a", "add", "p", "preview",
-		"ctrl+s", "save", "esc", "cancel")...)
+		"ctrl+s", e.saveHint(), "esc", "cancel")...)
+}
+
+func (e *editor) saveLabel() string {
+	if e.opts.DryRun {
+		return "Save & preview"
+	}
+	return "▶ Save & run"
+}
+
+func (e *editor) saveHint() string {
+	return strings.ToLower(strings.TrimPrefix(e.saveLabel(), "▶ "))
+}
+
+func buttonRows(w int, buttons ...seg) []line {
+	var groups [][]seg
+	for _, b := range buttons {
+		groups = append(groups, []seg{b, txt(" ")})
+	}
+	rows := flow(groups, w)
+	for i := range rows {
+		rows[i] = rightAlign(rows[i], w)
+	}
+	return rows
 }
 
 // describe explains the focused widget in one sentence.
@@ -1094,7 +1126,12 @@ func (e *editor) describe(id string) string {
 		return "Show the exact bwrap command box will run. Nothing runs."
 	case "cancel":
 		return "Leave without saving or running anything."
+	case "save-only":
+		return "Save the profile and exit without starting the program."
 	case "save":
+		if e.opts.DryRun {
+			return "Save the profile and print the command without running it."
+		}
 		return "Save this profile and run " + prog + " in the box."
 	}
 	return ""
@@ -1129,20 +1166,28 @@ func (e *editor) inputBox(keys string, w int) []line {
 	return append(out, line{txt("     "), styled(styleDim, keys)})
 }
 
-// previewLines is the preview screen: the command in a scrolling pane,
-// with Back and Save & run buttons.
+// previewLines is the preview screen with a scrolling command and the
+// same save choices as the editor.
 func (e *editor) previewLines(w int) []line {
-	ls := banner("Preview", line{styled(styleDim, "the exact command box will run · nothing has run yet")}, w)
+	ls := banner("Preview", line{styled(styleDim, "the planned command · nothing has run yet")}, w)
+	buttons := buttonRows(w,
+		e.page.button("pv:back", "Back", secondary, e.pvFocus == 0),
+		e.page.button("pv:save-only", "Save only", secondary, e.pvFocus == 1),
+		e.page.button("pv:save", e.saveLabel(), primary, e.pvFocus == 2),
+	)
+	keys := hints(w, "↑↓ pgup pgdn", "scroll", "tab", "switch button", "esc", "back", "ctrl+s", e.saveHint())
+	height := e.height
+	if height <= 0 {
+		height = 24
+	}
+	e.view.SetHeight(max(1, height-len(ls)-len(buttons)-len(keys)-3))
 	for _, l := range strings.Split(e.view.View(), "\n") {
 		ls = append(ls, line{txt(" "), txt(l)})
 	}
 	pct := fmt.Sprintf("%3.0f%%", e.view.ScrollPercent()*100)
-	buttons := line{
-		e.page.button("pv:back", "Back", secondary, !e.pvSave), txt("  "),
-		e.page.button("pv:save", "▶ Save & run", primary, e.pvSave), txt(" "),
-	}
-	footer := []line{ruleNote(w, pct), line{}, rightAlign(buttons, w), line{}}
-	footer = append(footer, hints(w, "↑↓ pgup pgdn", "scroll", "tab", "switch button", "esc", "back", "ctrl+s", "save & run")...)
+	footer := append([]line{ruleNote(w, pct), {}}, buttons...)
+	footer = append(footer, line{})
+	footer = append(footer, keys...)
 	for e.height > 0 && len(ls)+len(footer) < e.height {
 		ls = append(ls, line{})
 	}

@@ -508,25 +508,40 @@ func chip(on bool, onText, offText string, onSt lipgloss.Style) []seg {
 	return []seg{styled(styleDim, "○ "+offText)}
 }
 
-// menu renders Claude Code-style numbered options: "❯ 1. label" for the
-// selected one, in the accent colour, and "  2. label" for the rest.
-func menu(labels, details []string, selected int, idPrefix string, w int) []line {
+// listTop keeps the selection visible when the list or its available
+// height changes, even without a navigation key.
+func listTop(top, cursor, count, rows int) int {
+	top = max(cursor-rows+1, min(top, cursor))
+	return max(0, min(top, count-rows))
+}
+
+// menu renders only the visible choices, retaining their original numbers
+// and click targets as the picker scrolls.
+func menu(choices []Choice, first, last, selected int, hover string, w int) []line {
 	var out []line
-	digits := len(strconv.Itoa(len(labels)))
-	for i, label := range labels {
+	digits := len(strconv.Itoa(len(choices)))
+	nameWidth := 8
+	for _, c := range choices[first:last] {
+		nameWidth = max(nameWidth, lipgloss.Width(c.Name)+3)
+	}
+	for i := first; i < last; i++ {
+		id := "c:" + strconv.Itoa(i)
 		num := fmt.Sprintf("%*d. ", digits, i+1)
 		ptr, st := "   ", stylePlain
 		if i == selected {
 			ptr, st = " "+styleAccent.Render("❯")+" ", styleFocus
 		}
-		row := line{txt(ptr), seg{text: st.Render(num + Printable(label)), id: idPrefix + strconv.Itoa(i)}}
-		if i < len(details) && details[i] != "" {
+		if id == hover {
+			st = st.Underline(true)
+		}
+		label := pad(Printable(choices[i].Name), nameWidth)
+		row := line{{text: ptr, id: id}, {text: st.Render(num + label), id: id}}
+		if d := choices[i].Detail; d != "" {
 			room := w - width(row) - 4
-			d := details[i]
 			if r := []rune(d); room > 10 && len(r) > room {
 				d = string(r[:room-1]) + "…"
 			}
-			row = append(row, styled(styleDim, "   "+d))
+			row = append(row, seg{text: styleDim.Render("   " + Printable(d)), id: id})
 		}
 		out = append(out, row)
 	}

@@ -37,7 +37,7 @@ func openPTY(t *testing.T) (master, slave *os.File) {
 	t.Helper()
 	m, err := os.OpenFile("/dev/ptmx", os.O_RDWR|syscall.O_NOCTTY, 0)
 	if err != nil {
-		t.Skipf("no ptys here: %v", err)
+		missing(t, fmt.Sprintf("no ptys here: %v", err))
 	}
 	if err := unix.IoctlSetPointerInt(int(m.Fd()), unix.TIOCSPTLCK, 0); err != nil {
 		t.Fatal(err)
@@ -59,7 +59,8 @@ func (e *env) terminal(args ...string) *session {
 	master, slave := openPTY(e.t)
 	cmd := exec.Command(boxBin, args...)
 	cmd.Dir = e.proj
-	cmd.Env = []string{"HOME=" + e.home, "PATH=/usr/local/bin:/usr/bin:/bin", "TERM=xterm", "LANG=C.UTF-8"}
+	cmd.Env = []string{"HOME=" + e.home, "PATH=/usr/local/bin:/usr/bin:/bin", "TERM=xterm", "LANG=C.UTF-8",
+		"XDG_RUNTIME_DIR=" + e.root + "/run"}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
 	if err := cmd.Start(); err != nil {
@@ -131,11 +132,40 @@ func (s *session) must(text string) {
 }
 
 func needPython(t *testing.T) {
+	t.Helper()
 	if _, err := os.Stat("/usr/bin/python3"); err != nil {
-		if os.Getenv("BOX_E2E_REQUIRED") != "" {
-			t.Fatal("needs /usr/bin/python3")
+		missing(t, "needs /usr/bin/python3")
+	}
+}
+
+func TestNoTUIResetRefusesWithoutConfirmation(t *testing.T) {
+	e := setup(t)
+	e.sh(`echo keep > "$HOME/marker"`)
+	paths := []string{
+		profile.Path(e.dirs, "sh", "default"),
+		profile.FoldersPath(e.dirs),
+		profile.HomeDir(e.dirs, "sh", "default") + "/marker",
+	}
+	before := make(map[string][]byte)
+	for _, path := range paths {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
 		}
-		t.Skip("needs /usr/bin/python3")
+		before[path] = data
+	}
+
+	// Input and output are a real terminal. A confirmation screen would
+	// wait for a reply here instead of failing promptly.
+	s := e.terminal("--no-tui", "-r", "sh")
+	if !s.exited(5 * time.Second) || s.code != 125 {
+		t.Fatalf("expected reset to exit 125 without input:\n%s", s.output())
+	}
+	s.must("-y")
+	for path, want := range before {
+		if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
+			t.Errorf("reset changed %s without confirmation: %v", path, err)
+		}
 	}
 }
 
@@ -281,9 +311,7 @@ except OSError as err:
 
 // TestVsock codifies plan item B9: on WSL, AF_VSOCK leads to the Windows host.
 func TestVsock(t *testing.T) {
-	if _, err := os.Stat("/proc/sys/fs/binfmt_misc/WSLInterop"); err != nil {
-		t.Skip("not WSL")
-	}
+	needWSL(t)
 	needPython(t)
 	e := setup(t)
 	out := e.sh(`python3 -c 'import socket
