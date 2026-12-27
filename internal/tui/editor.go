@@ -42,6 +42,9 @@ type Options struct {
 	// Plan validates the whole profile against the machine and returns
 	// the dry-run command to preview.
 	Plan func(p profile.Profile, name string) (string, error)
+	// Save validates and persists the current settings. On error the
+	// editor stays open so the user can keep their edits under a new name.
+	Save func(p profile.Profile, name string) error
 }
 
 // Blocked is a host the restricted network refused, and why. Group, if
@@ -398,7 +401,7 @@ func (e *editor) save(only bool) tea.Cmd {
 		e.msg = fmt.Sprintf("A profile called %q already exists; choose another name.", name)
 	default:
 		p := e.build()
-		if _, err := e.opts.Plan(p, name); err != nil {
+		if err := e.opts.Save(p, name); err != nil {
 			e.msg = err.Error()
 			return nil
 		}
@@ -1123,7 +1126,7 @@ func (e *editor) describe(id string) string {
 	case "name":
 		return "The profile's name. Saving under a new name keeps the old profile as it was."
 	case "preview":
-		return "Show the exact bwrap command box will run. Nothing runs."
+		return "Preview the sandbox settings and bwrap arguments without starting the program."
 	case "cancel":
 		return "Leave without saving or running anything."
 	case "save-only":

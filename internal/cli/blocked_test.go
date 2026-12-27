@@ -328,7 +328,7 @@ func TestRefresherFollowsTheFiles(t *testing.T) {
 	r.prog.Name = "tool"
 	// The plan is built before the launch delay. A change during that
 	// delay predates the refresher itself and must affect request one.
-	initial, err := r.sharedNet()
+	initial, err := profile.LoadNetwork(r.h, d)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -584,7 +584,7 @@ func TestDisallowAndUnmute(t *testing.T) {
 	}
 
 	for _, o := range []options{{disallow: "clicked.example.com"}, {disallow: "https://Typed.Example.com/docs"}, {disallowGroup: "npm"}} {
-		if out, code := run(o, "tool"); code != 0 || !strings.Contains(out, "no longer allowed in tool's profile default") {
+		if out, code := run(o, "tool"); code != 0 || !strings.Contains(out, "from tool's profile default") || !strings.HasPrefix(out, "removed ") {
 			t.Errorf("%+v: exit %d: %s", o, code, out)
 		}
 	}
@@ -596,7 +596,7 @@ func TestDisallowAndUnmute(t *testing.T) {
 	}
 
 	for _, o := range []options{{disallow: "here.example.com", here: true}, {disallowGroup: "company", here: true}} {
-		if out, code := run(o); code != 0 || !strings.Contains(out, "no longer allowed in ~/code/shop") {
+		if out, code := run(o); code != 0 || !strings.Contains(out, "from ~/code/shop") || !strings.HasPrefix(out, "removed ") {
 			t.Errorf("%+v: exit %d: %s", o, code, out)
 		}
 	}

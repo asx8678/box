@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/BurntSushi/toml"
 )
@@ -146,6 +147,12 @@ func Remember(d Dirs, folder, program, name string) error {
 // Reset removes one profile, or all of program's profiles when name is
 // empty, and forgets only the corresponding entries. It never removes homes.
 func Reset(d Dirs, program, name string) error {
+	return ResetConfirmed(d, program, name, nil)
+}
+
+// ResetConfirmed checks the names shown at confirmation against the current
+// deletion set under the writers' lock. A nil slice means no prompt was used.
+func ResetConfirmed(d Dirs, program, name string, names []string) error {
 	if !ValidName(program) || name != "" && !ValidName(name) {
 		return fmt.Errorf("invalid program or profile name %q/%q", program, name)
 	}
@@ -154,6 +161,18 @@ func Reset(d Dirs, program, name string) error {
 		return err
 	}
 	defer unlock()
+	if names != nil {
+		current, err := List(d, program)
+		if err != nil {
+			return err
+		}
+		if name != "" {
+			current = slices.DeleteFunc(current, func(n string) bool { return n != name })
+		}
+		if !slices.Equal(current, names) {
+			return fmt.Errorf("%s's profiles changed during confirmation. Review them and try again", program)
+		}
+	}
 	f, err := loadFolders(FoldersPath(d), true)
 	if err != nil {
 		return err

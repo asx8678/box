@@ -77,10 +77,14 @@ func (m *picker) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "esc", "q", "ctrl+c":
 			return m, tea.Quit
 		default:
-			// 1–9 pick directly.
-			if n, err := strconv.Atoi(msg.String()); err == nil && n >= 1 && n <= len(m.choices) {
-				m.chosen = n - 1
-				return m, tea.Quit
+			// Only accept a profile number shown on the current page.
+			if n, err := strconv.Atoi(msg.String()); err == nil && n >= 1 && n <= 9 {
+				_, _, rows := m.layout(layoutWidth(m.width))
+				first, last := m.window(rows)
+				if first <= n-1 && n-1 < last {
+					m.chosen = n - 1
+					return m, tea.Quit
+				}
 			}
 		}
 	case tea.MouseClickMsg:
@@ -121,7 +125,7 @@ func (m *picker) layout(w int) (head, foot []line, rows int) {
 		m.button("run", action+" "+shorten(m.choices[m.cursor].Name, w-18-len(action)), primary, false), txt(" "),
 	}
 	foot = []line{{}, rule(w), {}, rightAlign(buttons, w), {}}
-	keys := hints(w, "↑↓", "choose", "pgup pgdn", "page", "enter", strings.ToLower(action), "1–9", "pick", "esc", "cancel")
+	keys := hints(w, "↑↓", "choose", "pgup pgdn", "page", "enter", strings.ToLower(action), "1–9", "if shown", "esc", "cancel")
 	foot = append(foot, keys...)
 	height := m.height
 	if height <= 0 {
@@ -141,11 +145,16 @@ func (m *picker) layout(w int) (head, foot []line, rows int) {
 	return head, foot, max(1, height-len(head)-len(foot))
 }
 
+func (m *picker) window(rows int) (first, last int) {
+	first = listTop(m.top, m.cursor, len(m.choices), rows)
+	return first, min(len(m.choices), first+rows)
+}
+
 func (m *picker) View() tea.View {
 	w := layoutWidth(m.width)
 	head, foot, rows := m.layout(w)
-	m.top = listTop(m.top, m.cursor, len(m.choices), rows)
-	last := min(len(m.choices), m.top+rows)
-	ls := append(head, menu(m.choices, m.top, last, m.cursor, m.hover, w)...)
+	first, last := m.window(rows)
+	m.top = first
+	ls := append(head, menu(m.choices, first, last, m.cursor, m.hover, w)...)
 	return m.draw(append(ls, foot...), "box")
 }

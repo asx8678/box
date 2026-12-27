@@ -376,8 +376,11 @@ func (l *netLog) blockedSummary(mute *egress.Policy) string {
 }
 
 func (l *netLog) close() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.f != nil {
 		l.f.Close()
+		l.f = nil
 	}
 }
 

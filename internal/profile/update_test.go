@@ -90,6 +90,44 @@ func TestRememberSkipsUnchangedFile(t *testing.T) {
 	}
 }
 
+func TestResetRechecksConfirmedNames(t *testing.T) {
+	d := netDirs(t)
+	if err := SaveEdited(d, "web", Default("tool"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := Remember(d, "/project", "tool", "web"); err != nil {
+		t.Fatal(err)
+	}
+	confirmed, err := List(d, "tool")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Another terminal creates a profile while the prompt is open.
+	if err := SaveEdited(d, "later", Default("tool"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := ResetConfirmed(d, "tool", "", confirmed); err == nil || !strings.Contains(err.Error(), "changed") {
+		t.Fatalf("a stale confirmation was accepted: %v", err)
+	}
+	if names, err := List(d, "tool"); err != nil || !slices.Equal(names, []string{"later", "web"}) {
+		t.Fatalf("profiles after refused reset: %v, %v", names, err)
+	}
+	f, err := LoadFolders(FoldersPath(d))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := f.Get("/project", "tool"); got != "web" {
+		t.Fatal("a refused reset changed folder memory")
+	}
+	// For a single deletion, only the selected profile was confirmed.
+	if err := ResetConfirmed(d, "tool", "web", confirmed); err != nil {
+		t.Fatal(err)
+	}
+	if names, err := List(d, "tool"); err != nil || !slices.Equal(names, []string{"later"}) {
+		t.Fatalf("single reset left %v, %v", names, err)
+	}
+}
+
 // Use separate processes so the test also catches a process-local mutex
 // accidentally replacing the file lock.
 func TestConcurrentConfigWriters(t *testing.T) {

@@ -71,6 +71,7 @@ func newTestEditor(t *testing.T) *editor {
 			return nil
 		},
 		Plan: func(p profile.Profile, name string) (string, error) { return "bwrap ...", nil },
+		Save: func(profile.Profile, string) error { return nil },
 	})
 	e.Update(tea.WindowSizeMsg{Width: 100, Height: 40})
 	return e
@@ -333,6 +334,9 @@ func TestPickerKeepsSelectedProfileVisible(t *testing.T) {
 			t.Fatalf("bad picker at height %d:\n%s", height, view)
 		}
 	}
+	if _, cmd := m.Update(press('2')); cmd != nil || m.chosen != -1 || m.cursor != 21 {
+		t.Fatalf("an off-screen shortcut changed the selection: chosen %d, cursor %d", m.chosen, m.cursor)
+	}
 	m.edit, m.dryRun = false, true
 	if !strings.Contains(plain(m.View().Content), "Preview profile-21") {
 		t.Fatal("dry-run picker should offer to preview the command")
@@ -340,6 +344,15 @@ func TestPickerKeepsSelectedProfileVisible(t *testing.T) {
 	clickOn(t, m, func() *lipgloss.Compositor { return m.hits }, "c:21")
 	if m.chosen != 21 {
 		t.Errorf("click on a scrolled profile chose index %d", m.chosen)
+	}
+	m = &picker{title: "tool", choices: m.choices, chosen: -1}
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 10})
+	m.View()
+	if _, cmd := m.Update(press('9')); cmd != nil || m.chosen != -1 {
+		t.Fatal("a shortcut below the visible page must be ignored")
+	}
+	if _, cmd := m.Update(press('2')); cmd == nil || m.chosen != 1 {
+		t.Fatalf("visible shortcut 2 chose index %d", m.chosen)
 	}
 }
 
@@ -411,6 +424,27 @@ func TestPreviewButtons(t *testing.T) {
 	clickOn(t, e, e.hitsFn(), "pv:save")
 	if e.result == nil || e.result.SaveOnly {
 		t.Errorf("Save & run in the preview should save: %q", e.msg)
+	}
+}
+
+func TestSaveConflictKeepsEdits(t *testing.T) {
+	e := newTestEditor(t)
+	e.opts.New = false
+	e.opts.Save = func(p profile.Profile, name string) error {
+		if name == "default" {
+			return errors.New("profile changed")
+		}
+		return nil
+	}
+	clickOn(t, e, e.hitsFn(), "wd:ro")
+	e.openPreview()
+	if cmd := e.save(false); cmd != nil || e.result != nil || e.preview || e.msg != "profile changed" {
+		t.Fatalf("editor closed or hid conflict: result %+v, message %q", e.result, e.msg)
+	}
+	e.name.SetValue("copy")
+	e.save(true)
+	if e.result == nil || !e.result.SaveOnly || e.result.Name != "copy" || e.result.Profile.Workdir.Mode != "ro" {
+		t.Fatalf("edits lost on retry: %+v", e.result)
 	}
 }
 
@@ -496,6 +530,7 @@ func kiroEditor(t *testing.T, w, h int) *editor {
 		Exists:    func(string) bool { return false },
 		CheckPath: func(string, bool, bool) error { return nil },
 		Plan:      func(profile.Profile, string) (string, error) { return "bwrap ...", nil },
+		Save:      func(profile.Profile, string) error { return nil },
 	})
 	e.Update(tea.WindowSizeMsg{Width: w, Height: h})
 	return e

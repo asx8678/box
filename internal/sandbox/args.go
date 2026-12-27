@@ -69,7 +69,8 @@ func (m Mount) args(fd int) []string {
 	return []string{flag, m.Src, m.Dest}
 }
 
-// DryRun renders the plan as a shell command that can be pasted and run:
+// DryRun renders a shell-style preview. Runtime descriptors and the proxy
+// socket are supplied only on launch. The preview shows
 // bwrap with an empty environment, as box runs it, and one operation per
 // line, the program's environment included. Variables passed from the host
 // show as "$NAME", which the shell fills in, so no API key is printed. The
@@ -101,8 +102,8 @@ func (p *Plan) DryRun(bwrap string) string {
 		if p.Filter.Vsock {
 			blocks = append(blocks, "VM sockets to the Windows host (AF_VSOCK)")
 		}
-		fmt.Fprintf(&b, "# fd %d: box's seccomp filter, blocking %s; box passes it at run time,\n"+
-			"# so pasting this command needs that fd or the --seccomp line removed.\n",
+		fmt.Fprintf(&b, "# fd %d: box's seccomp filter, blocking %s; box passes it at run time.\n"+
+			"# Run through box to supply this descriptor.\n",
 			DryRunSeccompFD, strings.Join(blocks, " and "))
 	}
 	for _, n := range p.Notes {
@@ -120,7 +121,7 @@ func (p *Plan) DryRun(bwrap string) string {
 		if len(p.Allowed) == 0 {
 			b.WriteString("#   nothing: the profile allows no hosts\n")
 		}
-		b.WriteString("# So pasting this command gives a box with no network at all.\n")
+		b.WriteString("# The proxy socket exists only while box runs the program.\n")
 	}
 	return b.String()
 }

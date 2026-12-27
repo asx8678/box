@@ -75,7 +75,7 @@ func SaveEdited(d Dirs, name string, p Profile, original *Profile) error {
 			return err
 		}
 		if !reflect.DeepEqual(current, *original) {
-			return fmt.Errorf("%s changed while the editor was open. Reopen it to edit the latest settings", path)
+			return fmt.Errorf("profile %q changed. Save under a new name or reopen to load the latest settings", name)
 		}
 	}
 	return Save(path, p)

@@ -157,6 +157,7 @@ func reset(dirs profile.Dirs, program string, o options, stdout, stderr io.Write
 	}
 
 	title := "box · reset " + target
+	var confirmed []string
 	if !o.yes {
 		if !interactive() {
 			return fail(stderr, fmt.Errorf("reset needs confirmation; run interactively or add -y to keep private homes"))
@@ -175,8 +176,9 @@ func reset(dirs profile.Dirs, program string, o options, stdout, stderr io.Write
 			fmt.Fprintln(stdout, "nothing changed")
 			return ExitBox
 		}
+		confirmed = append([]string{}, names...)
 	}
-	if err := profile.Reset(dirs, program, name); err != nil {
+	if err := profile.ResetConfirmed(dirs, program, name, confirmed); err != nil {
 		return fail(stderr, err)
 	}
 	fmt.Fprintf(stdout, "reset %s\n", target)

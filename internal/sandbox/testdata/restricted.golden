@@ -62,11 +62,11 @@ env -i /usr/bin/bwrap \
 profile=default
 network=restricted
 workdir=/home/u/code/proj'
-# fd 4: box's seccomp filter, blocking VM sockets to the Windows host (AF_VSOCK); box passes it at run time,
-# so pasting this command needs that fd or the --seccomp line removed.
+# fd 4: box's seccomp filter, blocking VM sockets to the Windows host (AF_VSOCK); box passes it at run time.
+# Run through box to supply this descriptor.
 # Network: restricted. The box has no network of its own. box runs a proxy on the
 # socket above while the program runs, and only these hosts are reachable through it:
 #   kiro-cli's own servers: app.kiro.dev, assets.app.kiro.dev, prod.us-east-1.auth.desktop.kiro.dev, runtime.us-east-1.kiro.dev, runtime.eu-central-1.kiro.dev, management.us-east-1.kiro.dev, management.eu-central-1.kiro.dev, q.us-east-1.amazonaws.com, q.eu-central-1.amazonaws.com, cognito-identity.us-east-1.amazonaws.com, cli.kiro.dev
 #   docs-microsoft: learn.microsoft.com
 #   custom: wiki.example.com
-# So pasting this command gives a box with no network at all.
+# The proxy socket exists only while box runs the program.

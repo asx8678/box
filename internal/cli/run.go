@@ -49,7 +49,7 @@ program untouched.
                delete just this profile and its folder selections
   -y           with -r or --delete-profile: skip confirmation and keep private homes
   --doctor     check bubblewrap and this machine, then exit
-  --net-log    show what restricted networks allowed and blocked lately
+  --net-log    show connected, blocked and failed network requests
   --blocked    browse the hosts restricted networks blocked lately, and allow
                them from the list (--here: only those blocked in this folder)
   --allow HOST allow HOST on the program's restricted network; with --here
@@ -250,19 +250,6 @@ type runner struct {
 	bwrap   string
 	network *bool
 	egress  string // the proxy socket, for a restricted network
-
-	shared     *profile.Network // the user's own groups and what folders allow
-	sharedErr  error
-	sharedRead bool
-}
-
-// sharedNet reads the shared network settings, once.
-func (r *runner) sharedNet() (*profile.Network, error) {
-	if !r.sharedRead {
-		r.shared, r.sharedErr = profile.LoadNetwork(r.h, r.dirs)
-		r.sharedRead = true
-	}
-	return r.shared, r.sharedErr
 }
 
 func run(h host.Host, dirs profile.Dirs, o options, name string, args []string, stdout, stderr io.Writer) (int, error) {
@@ -318,47 +305,36 @@ func run(h host.Host, dirs profile.Dirs, o options, name string, args []string, 
 		return ExitBox, err
 	}
 	name, p := sel.name, sel.profile
-	var original *profile.Profile
-	saveOnly := false
+	var plan *sandbox.Plan
 	if sel.edit {
-		if !sel.isNew {
-			original = profile.Snapshot(p)
-		}
-		res, err := r.edit(sel, o.dryRun)
+		res, checked, err := r.edit(sel, o.dryRun)
 		if err != nil {
 			return ExitBox, err
 		}
-		name, p, saveOnly = res.Name, res.Profile, res.SaveOnly
-		if name != sel.name {
-			original = nil // save under a new name, never overwrite an existing one
-		}
-		// Shared settings may have changed while the editor was open.
-		r.sharedRead = false
-	} else if o.newProfile != "" {
-		if s := profile.Suggest(h, dirs.Home, p); len(s) > 0 {
-			fmt.Fprintf(stderr, "box: folders named after %s that the profile doesn't mount: %s\n"+
-				"     add them under [home] in %s if it needs them\n",
-				r.prog.Name, strings.Join(s, ", "), profile.Path(dirs, r.prog.Name, name))
-		}
-	}
-
-	plan, err := r.plan(p, name)
-	if err != nil {
-		return ExitBox, err
-	}
-	// A new or edited profile is saved only once its sandbox is known to be
-	// valid. One saved in the editor is saved under --dry-run too: the user
-	// pressed Save.
-	if sel.edit || (sel.isNew && !o.dryRun) {
-		if err := profile.SaveEdited(dirs, name, p, original); err != nil {
-			return ExitBox, err
-		}
-		if saveOnly {
+		name, p, plan = res.Name, res.Profile, checked
+		if res.SaveOnly {
 			fmt.Fprintf(stderr, "box: saved profile %s; nothing ran\n", name)
 			return 0, nil
 		}
 		if o.dryRun {
 			fmt.Fprintf(stderr, "box: saved profile %s; nothing ran (--dry-run)\n", name)
+		}
+	} else {
+		if o.newProfile != "" {
+			if s := profile.Suggest(h, dirs.Home, p); len(s) > 0 {
+				fmt.Fprintf(stderr, "box: folders named after %s that the profile doesn't mount: %s\n"+
+					"     add them under [home] in %s if it needs them\n",
+					r.prog.Name, strings.Join(s, ", "), profile.Path(dirs, r.prog.Name, name))
+			}
+		}
+		plan, err = r.plan(p, name)
+		if err != nil {
+			return ExitBox, err
+		}
+		if sel.isNew && !o.dryRun {
+			if err := profile.SaveEdited(dirs, name, p, nil); err != nil {
+				return ExitBox, err
+			}
 		}
 	}
 	plan.FlushInput = sel.edit || sel.picked
@@ -420,7 +396,7 @@ func (r *runner) plan(p profile.Profile, name string) (*sandbox.Plan, error) {
 	var shared *profile.Network
 	if p.Network == profile.NetRestricted && r.network == nil {
 		var err error
-		if shared, err = r.sharedNet(); err != nil {
+		if shared, err = profile.LoadNetwork(r.h, r.dirs); err != nil {
 			return nil, err
 		}
 	}
@@ -444,10 +420,15 @@ func (r *runner) plan(p profile.Profile, name string) (*sandbox.Plan, error) {
 }
 
 // edit opens the profile editor on the selection and returns what was saved.
-func (r *runner) edit(sel selection, dryRun bool) (tui.Result, error) {
+func (r *runner) edit(sel selection, dryRun bool) (tui.Result, *sandbox.Plan, error) {
+	var original *profile.Profile
+	if !sel.isNew {
+		original = profile.Snapshot(sel.profile)
+	}
+	var checked *sandbox.Plan
 	// For display only: a mistake in the shared settings is reported when
 	// the sandbox is planned.
-	shared, _ := r.sharedNet()
+	shared, _ := profile.LoadNetwork(r.h, r.dirs)
 	res, err := tui.Edit(tui.Options{
 		DryRun:     dryRun,
 		Profile:    sel.profile,
@@ -473,11 +454,27 @@ func (r *runner) edit(sel selection, dryRun bool) (tui.Result, error) {
 			}
 			return plan.DryRun(r.bwrap), nil
 		},
+		Save: func(p profile.Profile, n string) error {
+			// Validate against current settings, even after a successful preview.
+			plan, err := r.plan(p, n)
+			if err != nil {
+				return err
+			}
+			expected := original
+			if n != sel.name {
+				expected = nil // a renamed profile must be new
+			}
+			if err := profile.SaveEdited(r.dirs, n, p, expected); err != nil {
+				return err
+			}
+			checked = plan
+			return nil
+		},
 	})
 	if errors.Is(err, tui.ErrCancelled) {
-		return tui.Result{}, errors.New("cancelled; nothing was saved or run")
+		return tui.Result{}, nil, errors.New("cancelled; nothing was saved or run")
 	}
-	return res, err
+	return res, checked, err
 }
 
 // selection is the profile to run and whether the editor opens first.
