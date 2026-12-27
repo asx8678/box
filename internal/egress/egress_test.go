@@ -91,6 +91,9 @@ func newHarness(t *testing.T, entries ...Entry) *harness {
 			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
 		},
 		Dial: func(_ context.Context, ap netip.AddrPort) (net.Conn, error) {
+			if ap.Port() == 8443 {
+				return nil, errors.New("connection refused")
+			}
 			a, b := net.Pipe()
 			go func() {
 				defer b.Close()
@@ -184,13 +187,13 @@ func TestSocks(t *testing.T) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if len(h.events) != 4 || !h.events[0].Allowed || h.events[1].Allowed || h.events[1].Host != "other.com" {
+	if len(h.events) != 4 || h.events[0].Outcome != Connected || h.events[1].Outcome != Blocked || h.events[1].Host != "other.com" {
 		t.Errorf("events %+v", h.events)
 	}
 }
 
 func TestHTTPConnect(t *testing.T) {
-	h := newHarness(t, Entry{Host: "*.example.com"})
+	h := newHarness(t, Entry{Host: "*.example.com"}, Entry{Host: "api.example.com:8443"})
 	if out := h.connect(t, "api.example.com:443"); !strings.Contains(out, "200 Connection established") ||
 		!strings.HasSuffix(out, "93.184.216.34:443 got hi\n") {
 		t.Errorf("allowed: %q", out)
@@ -200,6 +203,15 @@ func TestHTTPConnect(t *testing.T) {
 	}
 	if out := h.connect(t, "nowhere.example.com:443"); !strings.Contains(out, "502") {
 		t.Errorf("unresolvable: %q", out)
+	}
+	if out := h.connect(t, "api.example.com:8443"); !strings.Contains(out, "502") {
+		t.Errorf("dial failed: %q", out)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.events) != 4 || h.events[0].Outcome != Connected || h.events[1].Outcome != Blocked ||
+		h.events[2].Outcome != Failed || h.events[3].Outcome != Failed {
+		t.Errorf("unexpected proxy outcomes: %+v", h.events)
 	}
 }
 

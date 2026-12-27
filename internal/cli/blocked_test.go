@@ -54,7 +54,7 @@ func loadProfile(t *testing.T, d profile.Dirs, program, name string) profile.Pro
 }
 
 func block(l *netLog, host string, port uint16, reason string) {
-	l.write(egress.Event{Host: host, Port: port, Reason: reason})
+	l.write(egress.Event{Outcome: egress.Blocked, Host: host, Port: port, Reason: reason})
 }
 
 const notAllowed = "not in the allowed network"
@@ -326,7 +326,22 @@ func TestRefresherFollowsTheFiles(t *testing.T) {
 	saveProfile(t, d, "tool", "default", nil)
 	r := &runner{h: host.OS{}, dirs: d, wd: proj}
 	r.prog.Name = "tool"
+	// The plan is built before the launch delay. A change during that
+	// delay predates the refresher itself and must affect request one.
+	initial, err := r.sharedNet()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = profile.UpdateNetwork(r.h, d, func(n *profile.Network) bool {
+		return n.AllowHost(proj, "startup.example.com")
+	})
+	if err != nil || len(initial.Over(proj)) != 0 {
+		t.Fatalf("preparing launch change: %v", err)
+	}
 	refresh := r.refresher("default")
+	if p := refresh(); p == nil || !p.Allows("startup.example.com", 443) {
+		t.Fatal("first connection missed the change made during launch")
+	}
 	if refresh() != nil {
 		t.Fatal("nothing changed, yet there is a new policy")
 	}
@@ -359,8 +374,6 @@ func TestRefresherFollowsTheFiles(t *testing.T) {
 	elsewhere := &runner{h: host.OS{}, dirs: d, wd: filepath.Join(d.Home, "code/other")}
 	elsewhere.prog.Name = "tool"
 	fresh := elsewhere.refresher("default")
-	shared.MuteHost("noise.example.com") // any change, so that it looks
-	shared.Save()
 	if p := fresh(); p == nil || p.Allows("here.example.com", 443) || !p.Allows("later.example.com", 443) {
 		t.Errorf("another folder: %v", p)
 	}
@@ -372,6 +385,35 @@ func TestRefresherFollowsTheFiles(t *testing.T) {
 	}
 }
 
+func TestRefresherRetriesAfterReadError(t *testing.T) {
+	d, proj := netHome(t)
+	saveProfile(t, d, "tool", "default", nil)
+	r := &runner{h: host.OS{}, dirs: d, wd: proj}
+	r.prog.Name = "tool"
+	refresh := r.refresher("default")
+	if refresh() == nil {
+		t.Fatal("missing initial settings")
+	}
+	saveProfile(t, d, "tool", "default", func(p *profile.Profile) {
+		p.Allow.Public = []string{"retry.example.com"}
+	})
+	path := profile.Path(d, "tool", "default")
+	// Make the file temporarily unreadable by the profile loader. Changing
+	// permissions back leaves the inode, size and modification time intact.
+	if err := os.Chmod(path, 0o620); err != nil {
+		t.Fatal(err)
+	}
+	if refresh() != nil {
+		t.Fatal("invalid profile should retain the previous policy")
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if p := refresh(); p == nil || !p.Allows("retry.example.com", 443) {
+		t.Fatal("failed read prevented the next connection from retrying")
+	}
+}
+
 func TestHintSummaryAndWildcards(t *testing.T) {
 	r := &runner{}
 	r.prog.Name = "tool"
@@ -379,10 +421,10 @@ func TestHintSummaryAndWildcards(t *testing.T) {
 		e    egress.Event
 		want string
 	}{
-		{egress.Event{Host: "Docs.Example.com", Port: 443, Reason: notAllowed}, "run outside the box: box --allow docs.example.com tool"},
-		{egress.Event{Host: "git.example.com", Port: 8443, Reason: notAllowed}, "box --allow git.example.com:8443 tool"},
-		{egress.Event{Host: "lan.example.com", Port: 443, Reason: "resolves only to private addresses"}, "box -e tool"},
-		{egress.Event{Host: "bad host;rm", Port: 443, Reason: notAllowed}, "allow it in the profile"},
+		{egress.Event{Outcome: egress.Blocked, Host: "Docs.Example.com", Port: 443, Reason: notAllowed}, "run outside the box: box --allow docs.example.com tool"},
+		{egress.Event{Outcome: egress.Blocked, Host: "git.example.com", Port: 8443, Reason: notAllowed}, "box --allow git.example.com:8443 tool"},
+		{egress.Event{Outcome: egress.Blocked, Host: "lan.example.com", Port: 443, Reason: "resolves only to private addresses"}, "box -e tool"},
+		{egress.Event{Outcome: egress.Blocked, Host: "bad host;rm", Port: 443, Reason: notAllowed}, "allow it in the profile"},
 	} {
 		if got := r.hint(tt.e); !strings.Contains(got, tt.want) || strings.Contains(got, ";rm") {
 			t.Errorf("hint for %s: %q, want %q", tt.e.Host, got, tt.want)

@@ -300,7 +300,7 @@ echo "second=$second"`)
 		t.Fatal(err)
 	}
 	s.must("second=200")
-	if !s.exited(10 * time.Second) || s.code != 0 {
+	if !s.exited(10*time.Second) || s.code != 0 {
 		t.Fatalf("running box did not exit successfully:\n%s", s.output())
 	}
 	log, _ := os.ReadFile(e.dirs.State + "/net.log")

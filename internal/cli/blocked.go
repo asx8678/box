@@ -339,13 +339,26 @@ func applyBlocked(h host.Host, dirs profile.Dirs, row blockedRow, action string,
 	if err != nil {
 		return "", nil, err
 	}
-	if changed {
-		back = func() (string, error) {
-			_, err := disallowInProfile(dirs, row.program, row.profile, host, group)
-			return fmt.Sprintf("Took %s back from %s's profile %s.", what, row.program, row.profile), err
-		}
+	if !changed {
+		return fmt.Sprintf("%s is already allowed in %s's profile %s.", what, row.program, row.profile), nil, nil
+	}
+	back = func() (string, error) {
+		_, err := disallowInProfile(dirs, row.program, row.profile, host, group)
+		return fmt.Sprintf("Took %s back from %s's profile %s.", what, row.program, row.profile), err
 	}
 	return fmt.Sprintf("Allowed %s in %s's profile %s. u undoes this.", what, row.program, row.profile), back, nil
+}
+
+// folderSource reports a folder that still lists the requested host or
+// group, even after a duplicate entry was removed elsewhere.
+func folderSource(shared *profile.Network, wd, host, group string) string {
+	for _, key := range shared.Over(wd) {
+		fa := shared.Folder[key]
+		if group != "" && slices.Contains(fa.Groups, group) || group == "" && slices.Contains(fa.Hosts, host) {
+			return key
+		}
+	}
+	return ""
 }
 
 // changeFolder applies a single host or group edit to the current settings.
@@ -423,16 +436,13 @@ func disallow(h host.Host, dirs profile.Dirs, o options, rest []string, stdout, 
 		}
 		// An ancestor can list the same entry even when this folder
 		// had its own copy and the removal succeeded.
-		for _, key := range shared.Over(wd) {
-			fa := shared.Folder[key]
-			if group != "" && slices.Contains(fa.Groups, group) || group == "" && slices.Contains(fa.Hosts, host) {
-				if changed {
-					fmt.Fprintf(stdout, "removed %s from %s, but it is still allowed by %s\n", what, tilde(wd, dirs.Home), key)
-					return 0
-				}
-				return fail(stderr, fmt.Errorf("%s is allowed by %s, a folder above this one: run this there, or edit %s",
-					what, key, profile.NetworkFoldersPath(dirs)))
+		if key := folderSource(shared, wd, host, group); key != "" {
+			if changed {
+				fmt.Fprintf(stdout, "removed %s from %s, but it is still allowed by %s\n", what, tilde(wd, dirs.Home), key)
+				return 0
 			}
+			return fail(stderr, fmt.Errorf("%s is allowed by %s, a folder above this one: run this there, or edit %s",
+				what, key, profile.NetworkFoldersPath(dirs)))
 		}
 		if !changed {
 			fmt.Fprintf(stdout, "%s isn't allowed by %s; nothing changed\n", what, tilde(wd, dirs.Home))
@@ -454,9 +464,20 @@ func disallow(h host.Host, dirs profile.Dirs, o options, rest []string, stdout, 
 	if err != nil {
 		return fail(stderr, err)
 	}
+	shared, err := profile.LoadNetwork(h, dirs)
+	if err != nil {
+		return fail(stderr, err)
+	}
 	changed, err := disallowInProfile(dirs, program, name, host, group)
 	if err != nil {
 		return fail(stderr, err)
+	}
+	if key := folderSource(shared, wd, host, group); key != "" {
+		if changed {
+			fmt.Fprintf(stdout, "removed %s from %s's profile %s, but it is still allowed by %s\n", what, program, name, key)
+			return 0
+		}
+		return fail(stderr, fmt.Errorf("%s is allowed by %s. Edit that folder's entry in %s", what, key, profile.NetworkFoldersPath(dirs)))
 	}
 	if !changed {
 		fmt.Fprintf(stdout, "%s isn't in %s's profile %s; nothing changed\n"+

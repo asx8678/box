@@ -158,7 +158,7 @@ func TestNoTUIResetRefusesWithoutConfirmation(t *testing.T) {
 	// Input and output are a real terminal. A confirmation screen would
 	// wait for a reply here instead of failing promptly.
 	s := e.terminal("--no-tui", "-r", "sh")
-	if !s.exited(5 * time.Second) || s.code != 125 {
+	if !s.exited(5*time.Second) || s.code != 125 {
 		t.Fatalf("expected reset to exit 125 without input:\n%s", s.output())
 	}
 	s.must("-y")
