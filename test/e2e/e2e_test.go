@@ -7,8 +7,11 @@ package e2e
 
 import (
 	"bytes"
+	"encoding/pem"
 	"flag"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,6 +30,16 @@ func TestMain(m *testing.M) {
 		fmt.Println("skipping the end-to-end tests: -short")
 		return
 	}
+	if boxBin = os.Getenv("BOX_E2E_BINARY"); boxBin != "" {
+		if !filepath.IsAbs(boxBin) {
+			panic("BOX_E2E_BINARY must be an absolute path")
+		}
+		if _, err := exec.LookPath(boxBin); err != nil {
+			panic("BOX_E2E_BINARY: " + err.Error())
+		}
+		fmt.Println("testing", boxBin)
+		os.Exit(m.Run())
+	}
 	dir, err := os.MkdirTemp("", "box-e2e-bin")
 	if err != nil {
 		panic(err)
@@ -39,6 +52,33 @@ func TestMain(m *testing.M) {
 	code := m.Run()
 	os.RemoveAll(dir)
 	os.Exit(code)
+}
+
+// CI and the WSL release check require the test prerequisites. A local
+// developer can still run the suite on a machine without them.
+func missing(t *testing.T, reason string) {
+	t.Helper()
+	if os.Getenv("BOX_E2E_REQUIRED") != "" || os.Getenv("BOX_WSL_REQUIRED") == "1" {
+		t.Fatal(reason)
+	}
+	t.Skip(reason)
+}
+
+func needWSL(t *testing.T) {
+	t.Helper()
+	if _, err := os.Stat("/proc/sys/fs/binfmt_misc/WSLInterop"); err != nil {
+		if os.Getenv("BOX_WSL_REQUIRED") == "1" {
+			t.Fatalf("WSL interop required: %v", err)
+		}
+		t.Skip("not WSL")
+	}
+}
+
+func needCurl(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("curl"); err != nil {
+		missing(t, "needs curl")
+	}
 }
 
 type env struct {
@@ -64,12 +104,7 @@ func setup(t *testing.T) *env {
 	e.dirs = profile.Dirs{Home: e.home, Config: e.home + "/.config/box",
 		Data: e.home + "/.local/share/box", State: e.home + "/.local/state/box"}
 	if _, stderr, code := e.run("--doctor"); code != 0 {
-		// CI sets BOX_E2E_REQUIRED so a broken setup fails instead of
-		// quietly skipping every test.
-		if os.Getenv("BOX_E2E_REQUIRED") != "" {
-			t.Fatalf("bubblewrap can't run sandboxes here:\n%s", stderr)
-		}
-		t.Skipf("bubblewrap can't run sandboxes here:\n%s", stderr)
+		missing(t, "bubblewrap can't run sandboxes here:\n"+stderr)
 	}
 	e.profile(profile.Default("sh"))
 	return e
@@ -86,7 +121,7 @@ func (e *env) runIn(dir string, args ...string) (string, string, int) {
 	cmd := exec.Command(boxBin, args...)
 	cmd.Dir = dir
 	cmd.Env = []string{"HOME=" + e.home, "PATH=/usr/local/bin:/usr/bin:/bin", "TERM=dumb",
-		"LANG=C.UTF-8", "SECRET_TOKEN=do-not-leak"}
+		"LANG=C.UTF-8", "SECRET_TOKEN=do-not-leak", "XDG_RUNTIME_DIR=" + e.root + "/run"}
 	if v, ok := os.LookupEnv("WSL_INTEROP"); ok {
 		cmd.Env = append(cmd.Env, "WSL_INTEROP="+v)
 	}
@@ -165,31 +200,51 @@ func TestNetworkSwitch(t *testing.T) {
 	}
 }
 
-// A restricted profile reaches only what it allows, through box's proxy:
-// the box has no network of its own, so a program that ignores the proxy
-// gets nowhere. --no-net still works.
+// Use host loopback for the fixtures. Ask curl to proxy these requests
+// explicitly since box normally puts loopback in NO_PROXY.
+const localCurl = `curl --noproxy '' -sS -o /dev/null -w '%{http_code}' --max-time 5 `
+
+func fixture(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(http.StatusOK)
+}
+
+// A restricted profile reaches only what it allows through box's proxy.
 func TestRestrictedNetwork(t *testing.T) {
-	if _, err := exec.LookPath("curl"); err != nil {
-		t.Skip("needs curl")
-	}
+	needCurl(t)
 	e := setup(t)
+	plain := httptest.NewServer(http.HandlerFunc(fixture))
+	defer plain.Close()
+	secure := httptest.NewTLSServer(http.HandlerFunc(fixture))
+	defer secure.Close()
+	cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: secure.Certificate().Raw})
+	if err := os.WriteFile(e.proj+"/test-ca.pem", cert, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	p := profile.Default("sh")
 	p.Network = profile.NetRestricted
-	p.Allow = profile.Allow{Hosts: []string{"example.com"}}
+	p.Allow.Hosts = []string{plain.Listener.Addr().String(), secure.Listener.Addr().String()}
 	e.profile(p)
-	curl := `curl -sS -o /dev/null -w '%{http_code}' --max-time 20 `
-	if out, stderr, code := e.run("--no-tui", "sh", "-c", curl+"https://example.com"); code != 0 || out != "200" {
-		t.Fatalf("an allowed host: exit %d, %q\n%s", code, out, stderr)
+	if out, stderr, code := e.run("--no-tui", "sh", "-c", localCurl+"--cacert test-ca.pem "+secure.URL); code != 0 || out != "200" {
+		t.Fatalf("HTTPS to an allowed host: exit %d, %q\n%s", code, out, stderr)
 	}
-	if out, stderr, code := e.run("--no-tui", "sh", "-c", curl+"http://example.com"); code != 0 || out != "200" {
-		t.Errorf("plain http to an allowed host: exit %d, %q\n%s", code, out, stderr)
+	if out, stderr, code := e.run("--no-tui", "sh", "-c", localCurl+plain.URL); code != 0 || out != "200" {
+		t.Errorf("HTTP to an allowed host: exit %d, %q\n%s", code, out, stderr)
 	}
-	_, stderr, code := e.run("--no-tui", "sh", "-c", curl+"https://www.iana.org")
-	if code == 0 || !strings.Contains(stderr, "blocked 1 connection: www.iana.org:443") {
+	_, stderr, code := e.run("--no-tui", "sh", "-c", localCurl+"https://denied.invalid")
+	if code == 0 || !strings.Contains(stderr, "blocked 1 connection: denied.invalid:443") {
 		t.Errorf("a host not allowed: exit %d\n%s", code, stderr)
 	}
-	if _, _, code := e.run("--no-tui", "sh", "-c", curl+"--noproxy '*' https://example.com"); code == 0 {
-		t.Error("the program reached the network without the proxy")
+	if _, _, code := e.run("--no-tui", "sh", "-c", "curl --noproxy '*' --max-time 5 "+plain.URL); code == 0 {
+		t.Error("the program reached the host fixture without the proxy")
+	}
+	if os.Getenv("BOX_E2E_INTERNET") == "1" {
+		p.Allow.Hosts = []string{"example.com"}
+		e.profile(p)
+		for _, url := range []string{"https://example.com", "http://example.com"} {
+			if _, stderr, code := e.run("--no-tui", "sh", "-c", "curl -fsS --max-time 20 "+url); code != 0 {
+				t.Errorf("public smoke check %s: exit %d\n%s", url, code, stderr)
+			}
+		}
 	}
 	// Run as box's child, box's own descriptors still don't reach the box.
 	fds, _, _ := e.run("--no-tui", "sh", "-c", `for f in /proc/self/fd/*; do readlink "$f" || true; done`)
@@ -197,7 +252,7 @@ func TestRestrictedNetwork(t *testing.T) {
 		t.Errorf("box's descriptors leaked into a restricted box:\n%s", fds)
 	}
 	log, _ := os.ReadFile(e.dirs.State + "/net.log")
-	if !strings.Contains(string(log), "sh/default\tblocked\twww.iana.org:443") {
+	if !strings.Contains(string(log), "sh/default\tblocked\tdenied.invalid:443") {
 		t.Errorf("net.log:\n%s", log)
 	}
 	off, _, code := e.run("--no-tui", "--no-net", "sh", "-c", "tail -n +3 /proc/net/dev")
@@ -205,7 +260,7 @@ func TestRestrictedNetwork(t *testing.T) {
 		t.Errorf("--no-net on a restricted profile: exit %d\n%s", code, off)
 	}
 	// The proxy ends with the box and leaves no socket behind.
-	if left, _ := filepath.Glob(filepath.Join(os.TempDir(), fmt.Sprintf("box-%d", os.Getuid()), "*.sock")); len(left) > 0 {
+	if left, _ := filepath.Glob(filepath.Join(e.root, "run", "box", "*.sock")); len(left) > 0 {
 		t.Errorf("sockets left behind: %v", left)
 	}
 }
@@ -214,51 +269,46 @@ func TestRestrictedNetwork(t *testing.T) {
 // try, without a restart: the proxy follows box's settings. Here it is
 // allowed for the folder, so the profile itself never changes.
 func TestAllowWhileRunning(t *testing.T) {
-	if _, err := exec.LookPath("curl"); err != nil {
-		t.Skip("needs curl")
-	}
+	needCurl(t)
 	e := setup(t)
+	server := httptest.NewServer(http.HandlerFunc(fixture))
+	defer server.Close()
+	addr := server.Listener.Addr().String()
+	// A user-defined group can point at a local server.
+	group := fmt.Sprintf("[[group]]\nid = \"fixture\"\nhosts = [%q]\n", addr)
+	if err := os.WriteFile(profile.NetworkPath(e.dirs), []byte(group), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	p := profile.Default("sh")
 	p.Network = profile.NetRestricted
 	e.profile(p)
-	allowed := make(chan string, 1)
-	go func() {
-		time.Sleep(3 * time.Second)
-		cmd := exec.Command(boxBin, "--allow", "example.com", "--here")
-		cmd.Dir = e.proj
-		cmd.Env = []string{"HOME=" + e.home, "PATH=/usr/local/bin:/usr/bin:/bin"}
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			out = append(out, " (failed: "+err.Error()+")"...)
-		}
-		allowed <- string(out)
-	}()
-	// Blocked at first, the program keeps trying, as an agent would.
-	script := `n=0
-while [ $n -lt 25 ]; do
-  n=$((n+1))
-  c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 https://example.com)
-  if [ "$c" = 200 ]; then echo "reached it at try $n"; exit 0; fi
-  sleep 1
-done
-exit 1`
-	out, stderr, code := e.run("--no-tui", "sh", "-c", script)
-	if a := <-allowed; !strings.Contains(a, "allowed example.com in ~/code/proj,") {
-		t.Fatalf("box --allow --here: %s", a)
+
+	// Wait for the first actual refusal. Keep the same shell and proxy
+	// running, then let the shell retry exactly once after the change.
+	request := localCurl + server.URL
+	s := e.terminal("--no-tui", "sh", "-ec", `
+first=$(`+request+`)
+echo "first=$first"
+read -r retry
+second=$(`+request+`)
+echo "second=$second"`)
+	s.must("first=403")
+	if out, stderr, code := e.run("--allow-group", "fixture", "--here"); code != 0 {
+		t.Fatalf("box --allow-group --here: exit %d\n%s%s", code, out, stderr)
 	}
-	if code != 0 || !strings.Contains(out, "reached it at try") {
-		t.Errorf("the running box didn't pick up the change: exit %d, %q\n%s", code, out, stderr)
+	if _, err := s.master.Write([]byte("retry\n")); err != nil {
+		t.Fatal(err)
 	}
-	// It was refused before it was allowed, and logged with the folder.
-	if !strings.Contains(stderr, "example.com:443") {
-		t.Errorf("the first tries should have been blocked:\n%s", stderr)
+	s.must("second=200")
+	if !s.exited(10*time.Second) || s.code != 0 {
+		t.Fatalf("running box did not exit successfully:\n%s", s.output())
 	}
 	log, _ := os.ReadFile(e.dirs.State + "/net.log")
-	if !strings.Contains(string(log), "sh/default\tblocked\texample.com:443\tnot in the allowed network\t"+e.proj) ||
-		!strings.Contains(string(log), "sh/default\tallowed\texample.com:443") {
+	if !strings.Contains(string(log), "sh/default\tblocked\t"+addr+"\tnot in the allowed network\t"+e.proj) ||
+		!strings.Contains(string(log), "sh/default\tallowed\t"+addr) {
 		t.Errorf("net.log:\n%s", log)
 	}
-	if saved, err := profile.Load(profile.Path(e.dirs, "sh", "default"), "sh"); err != nil || len(saved.Allow.Public)+len(saved.Allow.Hosts) != 0 {
+	if saved, err := profile.Load(profile.Path(e.dirs, "sh", "default"), "sh"); err != nil || len(saved.Allow.Groups)+len(saved.Allow.Public)+len(saved.Allow.Hosts) != 0 {
 		t.Errorf("the profile changed: %+v, %v", saved.Allow, err)
 	}
 }
@@ -375,9 +425,7 @@ func TestStrictBlocksNestedSandboxes(t *testing.T) {
 }
 
 func TestWSLInteropIsUnreachable(t *testing.T) {
-	if _, err := os.Stat("/proc/sys/fs/binfmt_misc/WSLInterop"); err != nil {
-		t.Skip("not WSL")
-	}
+	needWSL(t)
 	e := setup(t)
 	e.sh(`set -e; test -z "${WSL_INTEROP:-}"; test ! -e /run/WSL; test ! -e /mnt/c`)
 	if _, err := os.Stat("/mnt/c/Windows/System32/cmd.exe"); err == nil {

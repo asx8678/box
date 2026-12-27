@@ -113,27 +113,41 @@ func summary(p profile.Profile, folders int) string {
 	return strings.Join(parts, " · ")
 }
 
-// reset deletes program's profiles and folder memory after confirmation.
+// reset deletes the selected profile or all of a program's profiles, and
+// only their matching folder memory.
 // The private home (login state, unpacked apps) is only deleted after a
 // second, separate yes; -y answers the first question only.
-func reset(dirs profile.Dirs, program string, yes bool, stdout, stderr io.Writer) int {
+func reset(dirs profile.Dirs, program string, o options, stdout, stderr io.Writer) int {
 	program = filepath.Base(program)
 	if !profile.ValidName(program) {
 		return fail(stderr, fmt.Errorf("%q is not a valid program name", program))
+	}
+	if o.noTUI && !o.yes {
+		return fail(stderr, fmt.Errorf("reset needs confirmation; omit --no-tui or add -y to keep private homes"))
 	}
 	names, err := profile.List(dirs, program)
 	if err != nil {
 		return fail(stderr, err)
 	}
+	name := o.deleteProfile
+	target := program
+	homes := filepath.Join(dirs.Data, "homes", program)
+	if name != "" {
+		if !slices.Contains(names, name) {
+			return fail(stderr, fmt.Errorf("%s has no profile %q", program, name))
+		}
+		names = []string{name}
+		homes = profile.HomeDir(dirs, program, name)
+		target += "/" + name
+	}
 	folders, err := loadFolders(dirs, stderr)
 	if err != nil {
 		return fail(stderr, err)
 	}
-	homes := filepath.Join(dirs.Data, "homes", program)
 	_, homeErr := os.Stat(homes)
 	remembered := 0
 	for _, progs := range folders.Entries {
-		if _, ok := progs[program]; ok {
+		if selected, ok := progs[program]; ok && (name == "" || selected == name) {
 			remembered++
 		}
 	}
@@ -142,10 +156,11 @@ func reset(dirs profile.Dirs, program string, yes bool, stdout, stderr io.Writer
 		return 0
 	}
 
-	title := "box · reset " + program
-	if !yes {
+	title := "box · reset " + target
+	var confirmed []string
+	if !o.yes {
 		if !interactive() {
-			return fail(stderr, fmt.Errorf("reset needs confirmation; run it in a terminal or add -y"))
+			return fail(stderr, fmt.Errorf("reset needs confirmation; run interactively or add -y to keep private homes"))
 		}
 		var body []string
 		if len(names) > 0 {
@@ -157,23 +172,20 @@ func reset(dirs profile.Dirs, program string, yes bool, stdout, stderr io.Writer
 		if homeErr == nil {
 			body = append(body, "Private home folders are asked about separately.")
 		}
-		if !ask(title, body, fmt.Sprintf("Reset %s?", program)) {
+		if !ask(title, body, fmt.Sprintf("Reset %s?", target)) {
 			fmt.Fprintln(stdout, "nothing changed")
 			return ExitBox
 		}
+		confirmed = append([]string{}, names...)
 	}
-	if err := os.RemoveAll(filepath.Join(dirs.Config, "profiles", program)); err != nil {
+	if err := profile.ResetConfirmed(dirs, program, name, confirmed); err != nil {
 		return fail(stderr, err)
 	}
-	folders.Forget(program)
-	if err := folders.Save(); err != nil {
-		return fail(stderr, err)
-	}
-	fmt.Fprintf(stdout, "reset %s\n", program)
+	fmt.Fprintf(stdout, "reset %s\n", target)
 
 	if homeErr == nil {
 		body := []string{homes, "They hold login state, caches and unpacked apps. This can't be undone."}
-		if !yes && ask(title, body, "Also delete the private home folders?") {
+		if !o.yes && ask(title, body, "Also delete the private home folders?") {
 			if err := removeAll(homes); err != nil {
 				return fail(stderr, err)
 			}

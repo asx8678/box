@@ -78,13 +78,7 @@ func (m *browser) visible() int { return m.layout(m.cols()).rows }
 // move shifts the cursor and scrolls so that it stays on screen.
 func (m *browser) move(delta int) {
 	m.cursor = max(0, min(len(m.rows)-1, m.cursor+delta))
-	switch {
-	case m.cursor < m.top:
-		m.top = m.cursor
-	case m.cursor >= m.top+m.visible():
-		m.top = m.cursor - m.visible() + 1
-	}
-	m.top = max(0, min(m.top, len(m.rows)-m.visible()))
+	m.top = listTop(m.top, m.cursor, len(m.rows), m.visible())
 }
 
 func (m *browser) say(warn bool, format string, a ...any) {
@@ -385,11 +379,26 @@ func (m *browser) View() tea.View {
 	n := len(m.rows)
 	ls := append([]line{}, lay.head...)
 	ls = append(ls, lay.scope...)
-	ls = append(ls, section("Blocked", "newest first"))
+	// The compact footer omits the detailed sentence. Always name the
+	// selected destination above the rows, including in a short terminal.
+	destination := "newest first"
+	if n > 0 {
+		row := m.rows[m.cursor]
+		destination = "profile " + row.Who
+		if m.folder {
+			destination = "folder unknown"
+			if row.Folder != "" {
+				destination = "folder " + shortenMiddle(Printable(row.Folder), max(5, w-20))
+			}
+		}
+	}
+	ls = append(ls, section("Blocked", destination))
 	if n == 0 {
 		ls = append(ls, line{txt("    "), styled(styleOK, "✓ nothing left to review")})
 	}
-	top := max(0, min(m.top, n-lay.rows))
+	// Resizing, changing scope and showing a note can all resize the list.
+	m.top = listTop(m.top, m.cursor, n, lay.rows)
+	top := m.top
 	last := min(n, top+lay.rows)
 	hostWidth := 12
 	for _, row := range m.rows[top:last] {

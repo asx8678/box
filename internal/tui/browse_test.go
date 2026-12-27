@@ -208,6 +208,34 @@ func TestBrowseScrollsAndClicks(t *testing.T) {
 	}
 }
 
+func TestBrowseKeepsDestinationAndSelectionVisible(t *testing.T) {
+	var rows []BlockedRow
+	for i := range 40 {
+		rows = append(rows, BlockedRow{Host: "same.example.com", Who: "tool/default", Program: "tool",
+			Folder: fmt.Sprintf("~/project-%02d", i), Count: 1, Reason: "not in the allowed network"})
+	}
+	m, calls := newTestBrowser(rows)
+	m.move(18)
+	m.View()
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 12})
+	check := func(folder string) {
+		t.Helper()
+		view := plain(m.View().Content)
+		if !strings.Contains(view, folder) || !strings.Contains(view, "❯ same.example.com") ||
+			m.cursor < m.top || m.cursor >= m.top+m.visible() || strings.Count(view, "\n")+1 > m.height {
+			t.Fatalf("expected %s and selected host on screen:\n%s", folder, view)
+		}
+	}
+	check("~/project-18")
+	m.Update(press(tea.KeyDown))
+	m.note = strings.Repeat("message ", 14)
+	check("~/project-19")
+	m.Update(press('a'))
+	if !slices.Equal(*calls, []applied{{19, AllowHost, true}}) {
+		t.Errorf("wrong destination: %v", *calls)
+	}
+}
+
 // The screen is never taller or wider than the terminal, so nothing it
 // says scrolls away and no line wraps under another.
 func TestBrowseFitsTheTerminal(t *testing.T) {

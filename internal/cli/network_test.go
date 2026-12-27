@@ -15,13 +15,13 @@ import (
 func TestNetLogAndRecentlyBlocked(t *testing.T) {
 	d := profile.Dirs{State: filepath.Join(t.TempDir(), "state")}
 	l := openNetLog(d, "tool/default", "/home/u/code/proj")
-	l.write(egress.Event{Host: "ok.example.com", Port: 443, Allowed: true})
+	l.write(egress.Event{Outcome: egress.Connected, Host: "ok.example.com", Port: 443})
 	for range 3 {
-		l.write(egress.Event{Host: "a.example.com", Port: 443, Reason: "not in the allowed network"})
+		l.write(egress.Event{Outcome: egress.Blocked, Host: "a.example.com", Port: 443, Reason: "not in the allowed network"})
 	}
-	l.write(egress.Event{Host: "b.example.com", Port: 8443, Reason: "not in the allowed network"})
-	l.write(egress.Event{Host: "evil\n\x1b[31m", Port: 443, Reason: "x"})
-	l.write(egress.Event{Host: "lan.example.com", Port: 443, Reason: "resolves only to private addresses"})
+	l.write(egress.Event{Outcome: egress.Blocked, Host: "b.example.com", Port: 8443, Reason: "not in the allowed network"})
+	l.write(egress.Event{Outcome: egress.Blocked, Host: "evil\n\x1b[31m", Port: 443, Reason: "x"})
+	l.write(egress.Event{Outcome: egress.Blocked, Host: "lan.example.com", Port: 443, Reason: "resolves only to private addresses"})
 	l.close()
 	if got := l.blockedSummary(nil); !strings.HasPrefix(got, "6 connections: a.example.com:443 (3), ") {
 		t.Errorf("summary %q", got)
@@ -32,7 +32,7 @@ func TestNetLogAndRecentlyBlocked(t *testing.T) {
 	}
 	// Another program's blocks aren't offered; an allowed host isn't either.
 	other := openNetLog(d, "other/default", "/home/u/code/proj")
-	other.write(egress.Event{Host: "c.example.com", Port: 443})
+	other.write(egress.Event{Outcome: egress.Blocked, Host: "c.example.com", Port: 443})
 	other.close()
 	p := profile.Default("tool")
 	p.Allow.Hosts = []string{"b.example.com:8443"}
@@ -66,7 +66,7 @@ func TestNetLogStaysBounded(t *testing.T) {
 	defer l.close()
 	const n = 20000 // well over a megabyte of lines, and of distinct names
 	for i := range n {
-		l.write(egress.Event{Host: fmt.Sprintf("host-%d.a-long-made-up-name.example.com", i), Port: 443, Reason: "not in the allowed network"})
+		l.write(egress.Event{Outcome: egress.Blocked, Host: fmt.Sprintf("host-%d.a-long-made-up-name.example.com", i), Port: 443, Reason: "not in the allowed network"})
 	}
 	if len(l.blocked) > 1000 {
 		t.Errorf("%d blocked hosts are remembered, want at most 1000", len(l.blocked))
@@ -82,5 +82,25 @@ func TestNetLogStaysBounded(t *testing.T) {
 		if fi.Size() > netLogMax+4096 {
 			t.Errorf("%s grew to %d bytes, over the %d limit", path, fi.Size(), netLogMax)
 		}
+	}
+}
+
+func TestConnectionFailuresStayOutOfBlockedSummary(t *testing.T) {
+	d, proj := netHome(t)
+	saveProfile(t, d, "tool", "default", nil)
+	l := openNetLog(d, "tool/default", proj)
+	for _, reason := range []string{"can't resolve: no such host", "connection refused"} {
+		l.write(egress.Event{Outcome: egress.Failed, Host: "api.example.com", Port: 443, Reason: reason})
+	}
+	l.close()
+	if got := l.blockedSummary(nil); got != "" {
+		t.Errorf("allow suggestion for a connection error: %q", got)
+	}
+	lines := readNetLog(d)
+	if len(lines) != 2 || lines[0].verdict != "failed" || lines[1].verdict != "failed" {
+		t.Fatalf("network log: %+v", lines)
+	}
+	if rows := blockedRows(d, nil, "", ""); len(rows) != 0 {
+		t.Errorf("connection failures offered for unblocking: %+v", rows)
 	}
 }

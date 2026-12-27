@@ -71,6 +71,7 @@ func newTestEditor(t *testing.T) *editor {
 			return nil
 		},
 		Plan: func(p profile.Profile, name string) (string, error) { return "bwrap ...", nil },
+		Save: func(profile.Profile, string) error { return nil },
 	})
 	e.Update(tea.WindowSizeMsg{Width: 100, Height: 40})
 	return e
@@ -169,17 +170,17 @@ func TestEditorSaveChecksName(t *testing.T) {
 	e := newTestEditor(t)
 	e.name.SetValue("taken")
 	e.Update(press(tea.KeyTab)) // save → wd:rw; back to save via activate
-	e.save()
+	e.save(false)
 	if e.result != nil || !strings.Contains(e.msg, "already exists") {
 		t.Errorf("saved over an existing profile: %q", e.msg)
 	}
 	e.name.SetValue("bad name")
-	e.save()
+	e.save(false)
 	if e.result != nil || e.focus != "name" {
 		t.Errorf("invalid name accepted: %q", e.msg)
 	}
 	e.name.SetValue("online")
-	e.save()
+	e.save(false)
 	if e.result == nil || e.result.Name != "online" {
 		t.Errorf("valid save failed: %q", e.msg)
 	}
@@ -298,21 +299,61 @@ func TestHoverAndTheme(t *testing.T) {
 	t.Fatal("net:on not on screen")
 }
 
-func TestPickerHoverSelects(t *testing.T) {
+func TestPickerHoverKeepsKeyboardSelection(t *testing.T) {
 	m := &picker{title: "t", choices: []Choice{{"a", ""}, {"b", ""}}, chosen: -1}
 	m.View()
 	for y := 0; y < 30; y++ {
 		for x := 0; x < 80; x++ {
 			if m.hits.Hit(x, y).ID() == "c:1" {
 				m.Update(tea.MouseMotionMsg{X: x, Y: y})
-				if m.cursor != 1 {
-					t.Errorf("cursor %d", m.cursor)
+				m.Update(press(tea.KeyEnter))
+				if m.hover != "c:1" || m.cursor != 0 || m.chosen != 0 {
+					t.Errorf("hover %q, cursor %d, chosen %d", m.hover, m.cursor, m.chosen)
 				}
 				return
 			}
 		}
 	}
 	t.Fatal("row not on screen")
+}
+
+func TestPickerKeepsSelectedProfileVisible(t *testing.T) {
+	m := &picker{title: "tool", chosen: -1, edit: true}
+	for i := range 40 {
+		m.choices = append(m.choices, Choice{"profile-" + strconv.Itoa(i), "net off"})
+	}
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 30})
+	for range 21 {
+		m.Update(press(tea.KeyDown))
+	}
+	for _, height := range []int{30, 10, 20} {
+		m.Update(tea.WindowSizeMsg{Width: 80, Height: height})
+		view := plain(m.View().Content)
+		if strings.Count(view, "\n")+1 > height || !strings.Contains(view, "22. profile-21") ||
+			!strings.Contains(view, "Edit profile-21") || strings.Contains(view, "1. profile-0 ") {
+			t.Fatalf("bad picker at height %d:\n%s", height, view)
+		}
+	}
+	if _, cmd := m.Update(press('2')); cmd != nil || m.chosen != -1 || m.cursor != 21 {
+		t.Fatalf("an off-screen shortcut changed the selection: chosen %d, cursor %d", m.chosen, m.cursor)
+	}
+	m.edit, m.dryRun = false, true
+	if !strings.Contains(plain(m.View().Content), "Preview profile-21") {
+		t.Fatal("dry-run picker should offer to preview the command")
+	}
+	clickOn(t, m, func() *lipgloss.Compositor { return m.hits }, "c:21")
+	if m.chosen != 21 {
+		t.Errorf("click on a scrolled profile chose index %d", m.chosen)
+	}
+	m = &picker{title: "tool", choices: m.choices, chosen: -1}
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 10})
+	m.View()
+	if _, cmd := m.Update(press('9')); cmd != nil || m.chosen != -1 {
+		t.Fatal("a shortcut below the visible page must be ignored")
+	}
+	if _, cmd := m.Update(press('2')); cmd == nil || m.chosen != 1 {
+		t.Fatalf("visible shortcut 2 chose index %d", m.chosen)
+	}
 }
 
 func TestEscGuardsUnsavedChanges(t *testing.T) {
@@ -381,8 +422,65 @@ func TestPreviewButtons(t *testing.T) {
 	}
 	clickOn(t, e, e.hitsFn(), "preview")
 	clickOn(t, e, e.hitsFn(), "pv:save")
-	if e.result == nil {
+	if e.result == nil || e.result.SaveOnly {
 		t.Errorf("Save & run in the preview should save: %q", e.msg)
+	}
+}
+
+func TestSaveConflictKeepsEdits(t *testing.T) {
+	e := newTestEditor(t)
+	e.opts.New = false
+	e.opts.Save = func(p profile.Profile, name string) error {
+		if name == "default" {
+			return errors.New("profile changed")
+		}
+		return nil
+	}
+	clickOn(t, e, e.hitsFn(), "wd:ro")
+	e.openPreview()
+	if cmd := e.save(false); cmd != nil || e.result != nil || e.preview || e.msg != "profile changed" {
+		t.Fatalf("editor closed or hid conflict: result %+v, message %q", e.result, e.msg)
+	}
+	e.name.SetValue("copy")
+	e.save(true)
+	if e.result == nil || !e.result.SaveOnly || e.result.Name != "copy" || e.result.Profile.Workdir.Mode != "ro" {
+		t.Fatalf("edits lost on retry: %+v", e.result)
+	}
+}
+
+func TestSaveOnly(t *testing.T) {
+	e := newTestEditor(t)
+	e.openInput("env")
+	typeText(e, "EXTRA_VAR")
+	clickOn(t, e, e.hitsFn(), "save-only")
+	if e.result == nil || !e.result.SaveOnly || !slices.Contains(e.result.Profile.Env.Pass, "EXTRA_VAR") {
+		t.Fatalf("save only lost input or would run the program: %+v", e.result)
+	}
+	e = newTestEditor(t)
+	e.opts.New = false
+	e.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+	e.Update(press(tea.KeyEnter))
+	if e.result == nil || !e.result.SaveOnly {
+		t.Fatal("Save only should be reachable from the keyboard")
+	}
+	e = newTestEditor(t)
+	e.openPreview()
+	e.Update(press(tea.KeyTab))
+	e.Update(press(tea.KeyEnter))
+	if e.result == nil || !e.result.SaveOnly {
+		t.Fatal("Save only in the preview should not run the program")
+	}
+	e = newTestEditor(t)
+	e.opts.DryRun = true
+	e.Update(tea.WindowSizeMsg{Width: 40, Height: 24})
+	view := plain(e.View().Content)
+	if !strings.Contains(view, "Save only") || !strings.Contains(view, "Save & preview") || strings.Contains(view, "Save & run") {
+		t.Fatalf("bad dry-run actions:\n%s", view)
+	}
+	e.name.SetValue("taken")
+	clickOn(t, e, e.hitsFn(), "save-only")
+	if e.result != nil || e.msg == "" {
+		t.Error("Save only must still validate the profile name")
 	}
 }
 
@@ -432,6 +530,7 @@ func kiroEditor(t *testing.T, w, h int) *editor {
 		Exists:    func(string) bool { return false },
 		CheckPath: func(string, bool, bool) error { return nil },
 		Plan:      func(profile.Profile, string) (string, error) { return "bwrap ...", nil },
+		Save:      func(profile.Profile, string) error { return nil },
 	})
 	e.Update(tea.WindowSizeMsg{Width: w, Height: h})
 	return e

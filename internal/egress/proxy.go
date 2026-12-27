@@ -13,15 +13,24 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
+)
+
+// Outcome is also the verdict written to net.log. Preserve the spelling
+// of the two original verdicts for readers of older logs.
+type Outcome string
+
+const (
+	Connected Outcome = "allowed"
+	Blocked   Outcome = "blocked"
+	Failed    Outcome = "failed"
 )
 
 // Event is one connection the box asked for, and the proxy's answer.
 type Event struct {
 	Host    string
 	Port    uint16
-	Allowed bool
+	Outcome Outcome
 	Reason  string // why it was blocked or failed; "" when it connected
 }
 
@@ -40,24 +49,26 @@ type Server struct {
 	// Refresh, if set, is asked before every connection whether the
 	// settings changed: it returns the new policy, or nil to keep the
 	// current one. A host allowed while the program runs then works at the
-	// program's next try. It is called from many goroutines.
+	// program's next try. Calls are serialized with policy replacement.
 	Refresh func() *Policy
 	// Hint says how to allow what e reports as blocked, for the error an
 	// HTTP client is sent; nil gives a general one.
 	Hint func(e Event) string
 
-	current atomic.Pointer[Policy] // the last policy Refresh returned
+	refreshMu sync.Mutex
 }
 
 // policy is the policy in force now.
 func (s *Server) policy() *Policy {
-	if s.Refresh != nil {
-		if p := s.Refresh(); p != nil {
-			s.current.Store(p)
-		}
+	if s.Refresh == nil {
+		return s.Policy
 	}
-	if p := s.current.Load(); p != nil {
-		return p
+	// A concurrent connection must not publish an older result after a
+	// newer one. Hold the lock only for refresh, never for DNS or dialing.
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
+	if p := s.Refresh(); p != nil {
+		s.Policy = p
 	}
 	return s.Policy
 }
@@ -152,8 +163,12 @@ func (s *Server) open(host string, port uint16) (net.Conn, error) {
 // log records the outcome and returns err.
 func (s *Server) log(host string, port uint16, err error) error {
 	if s.Log != nil {
-		e := Event{Host: host, Port: port, Allowed: err == nil}
+		e := Event{Host: host, Port: port, Outcome: Connected}
 		if err != nil {
+			e.Outcome = Failed
+			if errors.Is(err, errDenied) || errors.Is(err, errPrivate) {
+				e.Outcome = Blocked
+			}
 			e.Reason = err.Error()
 		}
 		s.Log(e)
@@ -256,7 +271,7 @@ func (s *Server) http(c net.Conn, br *bufio.Reader) {
 	case errors.Is(err, errDenied), errors.Is(err, errPrivate):
 		hint := "allow it in the profile"
 		if s.Hint != nil {
-			hint = s.Hint(Event{Host: host, Port: uint16(port), Reason: err.Error()})
+			hint = s.Hint(Event{Host: host, Port: uint16(port), Outcome: Blocked, Reason: err.Error()})
 		}
 		refuse(c, http.StatusForbidden, fmt.Sprintf("box: %s:%d is blocked: %v; %s", host, port, err, hint))
 		return

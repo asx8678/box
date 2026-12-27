@@ -275,29 +275,22 @@ func ago(stamp string) string {
 // a line saying what it did and the way back, which is nil when the action
 // changed nothing, so that undoing never takes away what was there before.
 func applyBlocked(h host.Host, dirs profile.Dirs, row blockedRow, action string, folder bool) (string, func() (string, error), error) {
-	shared, err := profile.LoadNetwork(h, dirs)
-	if err != nil {
-		return "", nil, err
-	}
 	// inFolders changes network-folders.toml as it is by then.
-	inFolders := func(change func(*profile.Network), done string) func() (string, error) {
+	inFolders := func(change func(*profile.Network) bool, done string) func() (string, error) {
 		return func() (string, error) {
-			shared, err := profile.LoadNetwork(h, dirs)
-			if err != nil {
-				return "", err
-			}
-			change(shared)
-			return done, shared.Save()
+			_, _, err := profile.UpdateNetwork(h, dirs, change)
+			return done, err
 		}
 	}
 	if action == tui.Mute {
-		var back func() (string, error)
-		if shared.MuteHost(row.entry) {
-			back = inFolders(func(n *profile.Network) { n.Unmute(row.entry) }, fmt.Sprintf("Unmuted %s: it is listed again.", row.entry))
-		}
-		if err := shared.Save(); err != nil {
+		_, changed, err := profile.UpdateNetwork(h, dirs, func(n *profile.Network) bool { return n.MuteHost(row.entry) })
+		if err != nil {
 			return "", nil, err
 		}
+		if !changed {
+			return fmt.Sprintf("%s is already muted.", row.entry), nil, nil
+		}
+		back := inFolders(func(n *profile.Network) bool { return n.Unmute(row.entry) }, fmt.Sprintf("Unmuted %s: it is listed again.", row.entry))
 		return fmt.Sprintf("Muted %s: it stays blocked and is no longer listed. u undoes this.", row.entry), back, nil
 	}
 	// One key never lets a name lead into the user's own network.
@@ -325,15 +318,18 @@ func applyBlocked(h host.Host, dirs profile.Dirs, row blockedRow, action string,
 		}
 		where := tilde(row.folder, dirs.Home)
 		took := fmt.Sprintf("Took %s back from %s.", what, where)
-		switch {
-		case group != "" && shared.AllowGroup(row.folder, group):
-			back = inFolders(func(n *profile.Network) { n.DisallowGroup(row.folder, group) }, took)
-		case group == "" && shared.AllowHost(row.folder, host):
-			back = inFolders(func(n *profile.Network) { n.DisallowHost(row.folder, host) }, took)
-		}
-		if err := shared.Save(); err != nil {
+		_, changed, err := profile.UpdateNetwork(h, dirs, func(n *profile.Network) bool {
+			return changeFolder(n, row.folder, host, group, true)
+		})
+		if err != nil {
 			return "", nil, err
 		}
+		if !changed {
+			return fmt.Sprintf("%s is already allowed in %s.", what, where), nil, nil
+		}
+		back = inFolders(func(n *profile.Network) bool {
+			return changeFolder(n, row.folder, host, group, false)
+		}, took)
 		return fmt.Sprintf("Allowed %s in %s, for every restricted program run there. u undoes this.", what, where), back, nil
 	}
 	if group != "" && row.group.Kind == profile.OwnKind {
@@ -343,57 +339,110 @@ func applyBlocked(h host.Host, dirs profile.Dirs, row blockedRow, action string,
 	if err != nil {
 		return "", nil, err
 	}
-	if changed {
-		back = func() (string, error) {
-			_, err := disallowInProfile(dirs, row.program, row.profile, host, group)
-			return fmt.Sprintf("Took %s back from %s's profile %s.", what, row.program, row.profile), err
+	if !changed {
+		return fmt.Sprintf("%s is already allowed in %s's profile %s.", what, row.program, row.profile), nil, nil
+	}
+	back = func() (string, error) {
+		removed, err := disallowInProfile(dirs, row.program, row.profile, host, group, false)
+		if err == nil && !removed {
+			return fmt.Sprintf("Nothing changed. The browser entry for %s is already gone.", what), nil
 		}
+		return fmt.Sprintf("Took %s back from %s's profile %s.", what, row.program, row.profile), err
 	}
 	return fmt.Sprintf("Allowed %s in %s's profile %s. u undoes this.", what, row.program, row.profile), back, nil
 }
 
-// disallowInProfile takes host, or else one of box's groups, out of a
-// saved profile, and reports whether that changed it. A host leaves both
-// of the profile's lists: the typed ones and those allowed from the list
-// of blocked ones.
-func disallowInProfile(d profile.Dirs, program, name, host, group string) (bool, error) {
-	path := profile.Path(d, program, name)
-	p, err := profile.Load(path, program)
-	if err != nil {
-		return false, err
+// folderSource finds a folder that still allows this entry. Match the
+// folder's groups and wildcards as the proxy does. A bare host requests
+// both default ports, but a remaining rule may cover only one.
+func folderSource(shared *profile.Network, wd, host, group string) string {
+	target, port, _, explicit := logTarget(host)
+	for _, key := range shared.Over(wd) {
+		fa := shared.Folder[key]
+		if group != "" {
+			if slices.Contains(fa.Groups, group) {
+				return key
+			}
+			continue
+		}
+		sets := []profile.AllowSet{{Hosts: fa.Hosts}}
+		for _, id := range fa.Groups {
+			if g, ok := shared.Group(id); ok {
+				sets = append(sets, profile.AllowSet{Hosts: g.Hosts})
+			}
+		}
+		policy, err := egress.NewPolicy(entries(sets))
+		if err != nil {
+			continue
+		}
+		if explicit {
+			if policy.Allows(target, port) {
+				return key
+			}
+			continue
+		}
+		http, https := policy.Allows(host, 80), policy.Allows(host, 443)
+		switch {
+		case http && https:
+			return key
+		case http:
+			return key + " (port 80)"
+		case https:
+			return key + " (port 443)"
+		}
 	}
-	before := len(p.Allow.Groups) + len(p.Allow.Hosts) + len(p.Allow.Public)
+	return ""
+}
+
+// changeFolder applies a single host or group edit to the current settings.
+func changeFolder(n *profile.Network, dir, host, group string, allow bool) bool {
 	if group != "" {
-		p.Allow.Groups = slices.DeleteFunc(p.Allow.Groups, func(g string) bool { return g == group })
-	} else {
-		p.Allow.Hosts = slices.DeleteFunc(p.Allow.Hosts, func(h string) bool { return h == host })
-		p.Allow.Public = slices.DeleteFunc(p.Allow.Public, func(h string) bool { return h == host })
+		if allow {
+			return n.AllowGroup(dir, group)
+		}
+		return n.DisallowGroup(dir, group)
 	}
-	if len(p.Allow.Groups)+len(p.Allow.Hosts)+len(p.Allow.Public) == before {
-		return false, nil
+	if allow {
+		return n.AllowHost(dir, host)
 	}
-	return true, profile.Save(path, p)
+	return n.DisallowHost(dir, host)
+}
+
+// disallowInProfile takes host, or else one of box's groups, out of a
+// saved profile. Only an explicit --disallow can remove a typed host.
+// Browser undo must preserve a host promoted to Custom in another editor.
+func disallowInProfile(d profile.Dirs, program, name, host, group string, includeCustom bool) (bool, error) {
+	_, changed, err := profile.Update(d, program, name, func(p *profile.Profile) bool {
+		before := len(p.Allow.Groups) + len(p.Allow.Hosts) + len(p.Allow.Public)
+		if group != "" {
+			p.Allow.Groups = slices.DeleteFunc(p.Allow.Groups, func(g string) bool { return g == group })
+		} else {
+			if includeCustom {
+				p.Allow.Hosts = slices.DeleteFunc(p.Allow.Hosts, func(h string) bool { return h == host })
+			}
+			p.Allow.Public = slices.DeleteFunc(p.Allow.Public, func(h string) bool { return h == host })
+		}
+		return len(p.Allow.Groups)+len(p.Allow.Hosts)+len(p.Allow.Public) != before
+	})
+	return changed, err
 }
 
 // disallow is box --disallow, --disallow-group and --unmute: the way back
 // from box --allow, from the browser's keys, and from muting.
 func disallow(h host.Host, dirs profile.Dirs, o options, rest []string, stdout, stderr io.Writer) int {
-	shared, err := profile.LoadNetwork(h, dirs)
-	if err != nil {
-		return fail(stderr, err)
-	}
 	if o.unmute != "" {
 		host := profile.CleanHost(o.unmute)
 		if len(rest) != 0 {
 			return fail(stderr, errors.New("--unmute takes only the host: a host is muted for every program"))
 		}
-		if !shared.Unmute(host) {
+		shared, changed, err := profile.UpdateNetwork(h, dirs, func(n *profile.Network) bool { return n.Unmute(host) })
+		if err != nil {
+			return fail(stderr, err)
+		}
+		if !changed {
 			fmt.Fprintf(stdout, "%s isn't muted; nothing changed\n", host)
 			printMuted(stdout, shared.Mute)
 			return 0
-		}
-		if err := shared.Save(); err != nil {
-			return fail(stderr, err)
 		}
 		fmt.Fprintf(stdout, "%s is reported again when it is blocked\n", host)
 		return 0
@@ -413,28 +462,25 @@ func disallow(h host.Host, dirs profile.Dirs, o options, rest []string, stdout, 
 		if len(rest) != 0 {
 			return fail(stderr, errors.New("--here is for this folder, whatever the program: leave the program out"))
 		}
-		changed := false
-		if group != "" {
-			changed = shared.DisallowGroup(wd, group)
-		} else {
-			changed = shared.DisallowHost(wd, host)
-		}
-		if !changed {
-			// It may still get through, by a folder above this one.
-			for _, key := range shared.Over(wd) {
-				fa := shared.Folder[key]
-				if group != "" && slices.Contains(fa.Groups, group) || group == "" && slices.Contains(fa.Hosts, host) {
-					return fail(stderr, fmt.Errorf("%s is allowed by %s, a folder above this one: run this there, or edit %s",
-						what, key, profile.NetworkFoldersPath(dirs)))
-				}
-			}
-			fmt.Fprintf(stdout, "%s isn't allowed by %s; nothing changed\n", what, tilde(wd, dirs.Home))
-			return 0
-		}
-		if err := shared.Save(); err != nil {
+		shared, changed, err := profile.UpdateNetwork(h, dirs, func(n *profile.Network) bool {
+			return changeFolder(n, wd, host, group, false)
+		})
+		if err != nil {
 			return fail(stderr, err)
 		}
-		fmt.Fprintf(stdout, "%s is no longer allowed in %s\n%s\n", what, tilde(wd, dirs.Home), live)
+		if key := folderSource(shared, wd, host, group); key != "" {
+			if changed {
+				fmt.Fprintf(stdout, "removed %s from %s, but it is still allowed by %s\n", what, tilde(wd, dirs.Home), key)
+				return 0
+			}
+			return fail(stderr, fmt.Errorf("%s is allowed by %s. Check its groups and hosts in %s",
+				what, key, profile.NetworkFoldersPath(dirs)))
+		}
+		if !changed {
+			fmt.Fprintf(stdout, "nothing changed. No entry for %s in %s\n", what, tilde(wd, dirs.Home))
+			return 0
+		}
+		fmt.Fprintf(stdout, "removed %s from %s\n%s\n", what, tilde(wd, dirs.Home), live)
 		return 0
 	}
 
@@ -450,16 +496,27 @@ func disallow(h host.Host, dirs profile.Dirs, o options, rest []string, stdout, 
 	if err != nil {
 		return fail(stderr, err)
 	}
-	changed, err := disallowInProfile(dirs, program, name, host, group)
+	shared, err := profile.LoadNetwork(h, dirs)
 	if err != nil {
 		return fail(stderr, err)
+	}
+	changed, err := disallowInProfile(dirs, program, name, host, group, true)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	if key := folderSource(shared, wd, host, group); key != "" {
+		if changed {
+			fmt.Fprintf(stdout, "removed %s from %s's profile %s, but it is still allowed by %s\n", what, program, name, key)
+			return 0
+		}
+		return fail(stderr, fmt.Errorf("%s is allowed by %s. Edit that folder's entry in %s", what, key, profile.NetworkFoldersPath(dirs)))
 	}
 	if !changed {
 		fmt.Fprintf(stdout, "%s isn't in %s's profile %s; nothing changed\n"+
 			"box --dry-run %s shows where each allowed host comes from\n", what, program, name, program)
 		return 0
 	}
-	fmt.Fprintf(stdout, "%s is no longer allowed in %s's profile %s\n%s\n", what, program, name, live)
+	fmt.Fprintf(stdout, "removed %s from %s's profile %s\n%s\n", what, program, name, live)
 	return 0
 }
 
@@ -467,23 +524,20 @@ func disallow(h host.Host, dirs profile.Dirs, o options, rest []string, stdout, 
 // profile, and reports whether that changed it. A host goes with those
 // allowed from the list of blocked ones, which may not lead into the LAN.
 func allowInProfile(d profile.Dirs, program, name, host, group string) (profile.Profile, bool, error) {
-	path := profile.Path(d, program, name)
-	p, err := profile.Load(path, program)
-	if err != nil {
-		return p, false, err
-	}
-	switch {
-	case group != "":
-		if slices.Contains(p.Allow.Groups, group) {
-			return p, false, nil
+	return profile.Update(d, program, name, func(p *profile.Profile) bool {
+		switch {
+		case group != "":
+			if slices.Contains(p.Allow.Groups, group) {
+				return false
+			}
+			p.Allow.Groups = append(p.Allow.Groups, group)
+		case slices.Contains(p.Allow.Public, host) || slices.Contains(p.Allow.Hosts, host):
+			return false
+		default:
+			p.Allow.Public = append(p.Allow.Public, host)
 		}
-		p.Allow.Groups = append(p.Allow.Groups, group)
-	case slices.Contains(p.Allow.Public, host) || slices.Contains(p.Allow.Hosts, host):
-		return p, false, nil
-	default:
-		p.Allow.Public = append(p.Allow.Public, host)
-	}
-	return p, true, profile.Save(path, p)
+		return true
+	})
 }
 
 // profileFor picks the profile box --allow changes: -p's, else the one
@@ -561,18 +615,15 @@ func allow(h host.Host, dirs profile.Dirs, o options, rest []string, stdout, std
 			return fail(stderr, fmt.Errorf("refusing to allow it for %s: that would cover every project in it; cd into a project first\n"+
 				"     (an entry for a folder of projects, such as ~/code, can be written by hand in %s)", tilde(wd, dirs.Home), profile.NetworkFoldersPath(dirs)))
 		}
-		changed := false
-		if group != "" {
-			changed = shared.AllowGroup(wd, group)
-		} else {
-			changed = shared.AllowHost(wd, host)
+		_, changed, err := profile.UpdateNetwork(h, dirs, func(n *profile.Network) bool {
+			return changeFolder(n, wd, host, group, true)
+		})
+		if err != nil {
+			return fail(stderr, err)
 		}
 		if !changed {
 			fmt.Fprintf(stdout, "%s is already allowed in %s\n", what, tilde(wd, dirs.Home))
 			return 0
-		}
-		if err := shared.Save(); err != nil {
-			return fail(stderr, err)
 		}
 		fmt.Fprintf(stdout, "allowed %s in %s, for every restricted program run there or below it\n%s\n", what, tilde(wd, dirs.Home), live)
 		return 0

@@ -198,19 +198,12 @@ func (r *runner) proxied(plan *sandbox.Plan, name string, stderr io.Writer) (int
 	return code, err
 }
 
-// stamp is what box compares to see that a file changed.
-type stamp struct {
-	size, mod int64
-	there     bool
-}
-
-func stamps(paths [3]string) (out [3]stamp) {
-	for i, p := range paths {
-		if fi, err := os.Stat(p); err == nil {
-			out[i] = stamp{fi.Size(), fi.ModTime().UnixNano(), true}
-		}
+// Atomic replacement can preserve both size and timestamp.
+func sameSettings(a, b os.FileInfo) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
 	}
-	return out
+	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 }
 
 // refresher is the proxy's Refresh for a run of profile name: a new policy
@@ -222,16 +215,24 @@ func stamps(paths [3]string) (out [3]stamp) {
 // files: a change of the network mode needs a new run.
 func (r *runner) refresher(name string) func() *egress.Policy {
 	paths := [3]string{profile.Path(r.dirs, r.prog.Name, name), profile.NetworkPath(r.dirs), profile.NetworkFoldersPath(r.dirs)}
-	var mu sync.Mutex
-	last := stamps(paths)
+	// The plan predates the launch delay. Read once on the first connection
+	// even if the change happened before this callback was constructed.
+	// Server serializes this callback and publication of its result.
+	var last [3]os.FileInfo
 	return func() *egress.Policy {
-		mu.Lock()
-		defer mu.Unlock()
-		now := stamps(paths)
-		if now == last {
+		var now [3]os.FileInfo
+		changed := last[0] == nil
+		for i, path := range paths {
+			fi, err := os.Stat(path)
+			if err != nil && !os.IsNotExist(err) {
+				return nil
+			}
+			now[i] = fi
+			changed = changed || !sameSettings(fi, last[i])
+		}
+		if !changed {
 			return nil
 		}
-		last = now
 		p, err := profile.Load(paths[0], r.prog.Name)
 		if err != nil {
 			return nil
@@ -244,6 +245,7 @@ func (r *runner) refresher(name string) func() *egress.Policy {
 		if err != nil {
 			return nil
 		}
+		last = now // retry failed reads, even when the metadata stays the same
 		return policy
 	}
 }
@@ -311,13 +313,10 @@ func (l *netLog) open() {
 func (l *netLog) write(e egress.Event) {
 	// The name comes from the program: escape anything that could break a
 	// line of the log or drive the terminal that shows it.
-	verdict, target := "allowed", net.JoinHostPort(tui.Printable(e.Host), strconv.Itoa(int(e.Port)))
-	if !e.Allowed {
-		verdict = "blocked"
-	}
+	target := net.JoinHostPort(tui.Printable(e.Host), strconv.Itoa(int(e.Port)))
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if !e.Allowed {
+	if e.Outcome == egress.Blocked {
 		if _, known := l.blocked[target]; known || len(l.blocked) < blockedMax {
 			l.blocked[target]++
 		} else {
@@ -326,7 +325,7 @@ func (l *netLog) write(e egress.Event) {
 	}
 	if l.f != nil {
 		// The folder is last: lines from before box logged it have none.
-		n, _ := fmt.Fprintf(l.f, "%s\t%s\t%s\t%s\t%s\t%s\n", time.Now().UTC().Format(time.RFC3339), l.who, verdict, target,
+		n, _ := fmt.Fprintf(l.f, "%s\t%s\t%s\t%s\t%s\t%s\n", time.Now().UTC().Format(time.RFC3339), l.who, e.Outcome, target,
 			tui.Printable(e.Reason), tui.Printable(l.folder))
 		// A long run rotates the log too, so the program can't fill the disk.
 		if l.size += int64(n); l.size > netLogMax {
@@ -377,8 +376,11 @@ func (l *netLog) blockedSummary(mute *egress.Policy) string {
 }
 
 func (l *netLog) close() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.f != nil {
 		l.f.Close()
+		l.f = nil
 	}
 }
 

@@ -82,7 +82,7 @@ func TestListAndReset(t *testing.T) {
 	}
 
 	out.Reset()
-	if code := reset(d, "kiro-cli", true, &out, &errb); code != 0 {
+	if code := reset(d, "kiro-cli", options{yes: true}, &out, &errb); code != 0 {
 		t.Fatalf("reset: exit %d %s", code, errb.String())
 	}
 	if names, _ := profile.List(d, "kiro-cli"); len(names) != 0 {
@@ -101,7 +101,7 @@ func TestListAndReset(t *testing.T) {
 	if !strings.Contains(out.String(), "kept private home") {
 		t.Errorf("reset didn't say it kept the home:\n%s", out.String())
 	}
-	if code := reset(d, ".hidden", true, &out, &errb); code != ExitBox {
+	if code := reset(d, ".hidden", options{yes: true}, &out, &errb); code != ExitBox {
 		t.Errorf("a bad name should be refused, exit %d", code)
 	}
 }
@@ -110,7 +110,7 @@ func TestResetNeedsConfirmationWithoutTerminal(t *testing.T) {
 	d := tempDirs(t)
 	profile.Save(profile.Path(d, "bash", "default"), profile.Default("bash"))
 	var out, errb bytes.Buffer
-	if code := reset(d, "bash", false, &out, &errb); code != ExitBox || !strings.Contains(errb.String(), "-y") {
+	if code := reset(d, "bash", options{}, &out, &errb); code != ExitBox || !strings.Contains(errb.String(), "-y") {
 		t.Errorf("exit %d: %s", code, errb.String())
 	}
 	if names, _ := profile.List(d, "bash"); len(names) != 1 {
@@ -149,5 +149,55 @@ func TestDevNullIsNotATerminal(t *testing.T) {
 	defer f.Close()
 	if isTerminal(f) {
 		t.Error("/dev/null taken for a terminal")
+	}
+}
+
+func TestDeleteOneProfile(t *testing.T) {
+	d, wd := netHome(t)
+	other := filepath.Join(d.Home, "code/other")
+	for _, name := range []string{"work", "personal"} {
+		saveProfile(t, d, "tool", name, nil)
+		if err := os.MkdirAll(profile.HomeDir(d, "tool", name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := profile.Remember(d, wd, "tool", "work"); err != nil {
+		t.Fatal(err)
+	}
+	if err := profile.Remember(d, other, "tool", "personal"); err != nil {
+		t.Fatal(err)
+	}
+	var out, stderr bytes.Buffer
+	o, _, err := parse([]string{"--delete-profile", "work", "--no-tui", "tool"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := reset(d, "tool", o, &out, &stderr); code != ExitBox {
+		t.Fatalf("unconfirmed deletion returned %d", code)
+	}
+	o.yes = true
+	if code := reset(d, "tool", o, &out, &stderr); code != 0 {
+		t.Fatalf("delete: %d %s", code, stderr.String())
+	}
+	if names, err := profile.List(d, "tool"); err != nil || len(names) != 1 || names[0] != "personal" {
+		t.Fatalf("remaining profiles: %v, %v", names, err)
+	}
+	folders, err := profile.LoadFolders(profile.FoldersPath(d))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := folders.Get(wd, "tool"); ok {
+		t.Error("deleted profile still remembered")
+	}
+	if got, _ := folders.Get(other, "tool"); got != "personal" {
+		t.Errorf("other selection: %q", got)
+	}
+	for _, name := range []string{"work", "personal"} {
+		if _, err := os.Stat(profile.HomeDir(d, "tool", name)); err != nil {
+			t.Errorf("-y should keep %s's home: %v", name, err)
+		}
+	}
+	if code := reset(d, "tool", o, &out, &stderr); code != ExitBox {
+		t.Error("deleting a missing profile must fail")
 	}
 }
