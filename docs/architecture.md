@@ -2,7 +2,7 @@
 
 Sep 30, 2026
 
-> Some facts and design choices below are corrected in [implementation-plan.md](implementation-plan.md), which is the plan to build from.
+> This is the original design. See [the README](../README.md) for current commands and [the network design](v2-network-design.md) for restricted runs, where box stays alive to serve the proxy. [The implementation plan](implementation-plan.md) records earlier corrections.
 
 ## Overview
 

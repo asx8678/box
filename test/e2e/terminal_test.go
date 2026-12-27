@@ -138,6 +138,30 @@ func needPython(t *testing.T) {
 	}
 }
 
+func TestSaveOnlyDoesNotLaunchOrRemember(t *testing.T) {
+	e := setup(t)
+	s := e.terminal("-n", "copy", "sh", "-c", "touch ran")
+	s.must("Save only")
+	// The editor deliberately ignores keystrokes for its first 200 ms.
+	time.Sleep(300 * time.Millisecond)
+	// Move left from Save & run to Save only, then press Enter.
+	if _, err := s.master.Write([]byte("h\r")); err != nil {
+		t.Fatal(err)
+	}
+	if !s.exited(10*time.Second) || s.code != 0 {
+		t.Fatalf("Save only failed:\n%s", s.output())
+	}
+	s.must("saved profile copy")
+	if _, err := profile.Load(profile.Path(e.dirs, "sh", "copy"), "sh"); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{e.proj + "/ran", profile.HomeDir(e.dirs, "sh", "copy"), profile.FoldersPath(e.dirs)} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("unexpected side effect at %s: %v", path, err)
+		}
+	}
+}
+
 func TestNoTUIResetRefusesWithoutConfirmation(t *testing.T) {
 	e := setup(t)
 	e.sh(`echo keep > "$HOME/marker"`)

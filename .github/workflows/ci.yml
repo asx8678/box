@@ -3,6 +3,8 @@ name: ci
 on:
   push:
   pull_request:
+  release:
+    types: [published]
 
 permissions:
   contents: read
@@ -73,8 +75,28 @@ jobs:
           sha256sum -c SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: box-${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+          name: box-${{ github.sha }}
+          if-no-files-found: error
           path: |
             box-linux-amd64
             box-linux-arm64
             SHA256SUMS
+
+  # Only attach assets to a release a maintainer has already published.
+  release-assets:
+    if: github.event_name == 'release'
+    needs: package
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: box-${{ github.sha }}
+      - name: Verify and attach tested binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          sha256sum -c SHA256SUMS
+          gh release upload "$TAG" box-linux-amd64 box-linux-arm64 SHA256SUMS --repo "$GITHUB_REPOSITORY"

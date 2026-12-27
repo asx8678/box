@@ -7,7 +7,9 @@ cd ~/code/my-project
 box kiro-cli
 ```
 
-The first time, a one-screen editor (mouse or keyboard) asks what the program may use and saves the answers as a profile. After that, `box kiro-cli` starts straight away. box then replaces itself with `bwrap`, so nothing of box keeps running and the program gets the terminal directly.
+The first time, the editor asks what the program may use. Choose **Save & run** to start it now, or **Save only** to keep the profile without launching. With one saved profile, `box kiro-cli` starts straight away. Review the network switch before saving. Kiro CLI and Kiro Crew start with it **on**.
+
+With networking off or on, `bwrap` replaces the box process and takes over the terminal. For a restricted network, box stays alive to run the proxy until the program exits.
 
 On a terminal, box first prints one line saying what it starts and how, which stays in the scrollback:
 
@@ -15,19 +17,55 @@ On a terminal, box first prints one line saying what it starts and how, which st
  ✻ box  kiro-cli · profile default · network on · project read-write
 ```
 
-After the editor or the picker it holds that line for about two seconds under "launching kiro-cli in the sandbox", so the hand-over is seen; Ctrl+C during the hold stops box before anything runs. `--no-tui`, or a redirected stderr, keeps box quiet.
+After the editor or picker, box displays the launch line for about two seconds. Press Ctrl+C during that pause to cancel the launch. `--no-tui` or redirected stderr suppresses the launch line. Errors and warnings still go to stderr.
 
-> **Status:** milestones 1–6 of [the implementation plan](docs/implementation-plan.md) are written, and the unit tests pass. The end-to-end tests with real bubblewrap (`make test-linux`) run in CI on Ubuntu 24.04 amd64 and arm64 and pass there; the WSL-only vsock test is skipped outside WSL. Open choices are in [docs/decisions.md](docs/decisions.md).
+CI runs the Linux tests on Ubuntu 24.04 amd64 and arm64. Windows interop, VM sockets and a real Kiro session need [separate WSL2 checks](docs/m6-runbook.md). See [the decision log](docs/decisions.md) for the results so far.
 
 ## Install
 
-```
+On Ubuntu or Ubuntu on WSL2, install bubblewrap. Run box as your regular user.
+
+```sh
+sudo apt update
 sudo apt install bubblewrap
-make install                             # builds bin/box and installs it to ~/.local/bin/box
-box --doctor                             # checks bubblewrap and this machine
 ```
 
-`make install PREFIX=/usr/local` installs elsewhere; `make build-linux` cross-compiles amd64 and arm64 binaries from any machine. On WSL no other setup is needed. On native Ubuntu 24.04 or later, `box --doctor` explains the AppArmor step if user namespaces are blocked.
+### Build from source
+
+Install [Go 1.27 or newer](https://go.dev/doc/install) and check that `go version` reports the expected version. Run these commands in the Linux filesystem.
+
+```sh
+sudo apt install git make
+git clone https://github.com/asx8678/box.git
+cd box
+go version
+make install
+export PATH="$HOME/.local/bin:$PATH"
+box --doctor
+```
+
+To keep the command on your PATH, put the `export` line in your shell's startup file if needed. `make install PREFIX="$HOME/Box App"` installs to a different prefix. Add its `bin` directory to PATH instead. On native Ubuntu, `box --doctor` explains the AppArmor step if user namespaces are blocked.
+
+### Install a prebuilt binary
+
+For [releases](https://github.com/asx8678/box/releases) that include binaries, download `SHA256SUMS` and the matching Linux file into the same empty directory. Use `box-linux-amd64` for `x86_64` or `box-linux-arm64` for `aarch64`. From that directory, on Ubuntu, run the following in Bash.
+
+```bash
+(
+  set -eo pipefail
+  case "$(uname -m)" in
+    x86_64) binary=box-linux-amd64 ;;
+    aarch64) binary=box-linux-arm64 ;;
+    *) echo "Unsupported architecture" >&2; exit 1 ;;
+  esac
+  grep "  ${binary}$" SHA256SUMS | sha256sum --check -
+  install -Dm755 "$binary" "$HOME/.local/bin/box"
+  "$HOME/.local/bin/box" --doctor
+)
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+To uninstall the default installation, remove `~/.local/bin/box`. Profiles and private homes remain available for a later installation.
 
 ## What the program can see
 
@@ -56,16 +94,16 @@ Also:
 box [flags] <program> [program args...]
 ```
 
-box's flags go **before** the program name; everything after it goes to the program untouched.
+Put box's flags **before** the program name. Empty option values and conflicting operations fail with exit code 125. Everything after the program name, including empty arguments, goes to the program untouched.
 
 | Command | What it does |
 | --- | --- |
 | `box kiro-cli` | Run with this folder's profile, or the only one. The editor opens if there's none yet, and a picker if there are several |
-| `box -p online kiro-cli` | Run with the profile `online` |
-| `box -n online kiro-cli` | Create the profile `online` in the editor, then run |
-| `box -n online --no-tui kiro-cli` | Save the preset as `online` without the editor (for scripts) |
-| `box -e kiro-cli` | Edit the profile that would be used, then run |
-| `box --dry-run kiro-cli` | Print the exact `bwrap` command instead of running it |
+| `box -p online kiro-cli` | Run with the profile `online` and remember it in this folder |
+| `box -n online kiro-cli` | Create `online` in the editor, starting from `default` if it exists |
+| `box -n online --no-tui kiro-cli` | Save the preset as `online` and run the program without the editor |
+| `box -e kiro-cli` | Edit the selected profile, then choose whether to launch |
+| `box --dry-run kiro-cli` | Preview the sandbox and command without launching the program |
 | `box -l` | List programs and their profiles |
 | `box --blocked` | Browse the hosts restricted networks blocked lately, and allow them from the list (`--here`: only those blocked in this folder) |
 | `box --allow HOST kiro-cli` | Allow a host in the program's profile. A box that is running picks it up at its next try |
@@ -73,9 +111,14 @@ box's flags go **before** the program name; everything after it goes to the prog
 | `box --allow-group npm --here` | The same for a whole group: one of box's, or one of your own |
 | `box --disallow HOST kiro-cli` | Take a host back from the profile; `--here` from this folder, `--disallow-group` for a group |
 | `box --unmute HOST` | Report a muted host again when it is blocked |
-| `box --net-log` | Show what restricted networks allowed and blocked lately |
-| `box -r kiro-cli` | Delete the program's profiles and folder memory; asks separately about its private home |
+| `box --net-log` | Show recent allowed, blocked and failed connections |
+| `box --delete-profile online kiro-cli` | Delete just `online` and its remembered folder selections |
+| `box -r kiro-cli` | Delete all profiles and folder selections for Kiro CLI |
 | `box --doctor` | Check bubblewrap, the kernel and WSL |
+
+Both deletion commands ask separately about private homes. Add `-y` to skip prompts and **keep** those homes. With `--no-tui`, deletion requires `-y`.
+
+`--dry-run` shows a preview for inspection. The running sandbox may need file descriptors or a proxy socket that box supplies at launch. An explicit **Save & preview** in the editor writes the profile. A scripted `--dry-run -n NAME --no-tui` leaves the preset unsaved.
 
 Exit codes:
 - the program's own code, or 128+N if a signal killed it;
@@ -87,11 +130,15 @@ Exit codes:
 
 Profiles are TOML files in `~/.config/box/profiles/<program>/<name>.toml`. That folder is never visible inside a sandbox, so a program can't change its own permissions. Each profile gets a private home folder in `~/.local/share/box/homes/<program>/<name>/`.
 
-Any program starts from the same default: project read-write, network off, nothing else. A profile can also list `tools`, other commands the program runs (such as `kiro-cli`, `node` or `uvx` for MCP servers); box mounts their install folders read-only, like the program's own. Program folders are always read-only outside the project, so a boxed program can't rewrite itself or its tools. AppImages are extracted to `/tmp` instead of mounted with FUSE, and snaps are refused, because they can't start inside a sandbox. The editor suggests existing folders named after the program, such as `~/.<name>` and `~/.config/<name>`. Presets pre-fill `kiro-cli`, `kirocrew` and the shells.
+Box saves changes from concurrent terminals under a short lock. If someone changed the same profile while you were editing it, the editor keeps your changes on screen. Save them under a new name or reopen the original to see the latest settings. **Save only** leaves this folder's selection unchanged.
+
+The generic preset and shells start with a read-write project and networking off. The `kiro-cli` and `kirocrew` presets enable networking and preselect program-specific folders and tools.
+
+A profile can also list `tools`, other commands the program runs (such as `kiro-cli`, `node` or `uvx` for MCP servers). Box mounts their install folders read-only, like the program's own. Program folders are always read-only outside the project, so a boxed program can't rewrite itself or its tools. AppImages are extracted to `/tmp` instead of mounted with FUSE, and snaps are refused, because they can't start inside a sandbox. The editor suggests existing folders named after the program, such as `~/.<name>` and `~/.config/<name>`.
 
 ## Allowing what a restricted network blocked
 
-After a restricted run, box says what it blocked and names the two commands below.
+After a restricted run, box reports blocked requests and suggests ways to allow them. In `box --net-log`, `allowed` means the proxy connected, `blocked` means a network rule refused the request, and `failed` means DNS or the connection failed. Only blocked requests appear in the summary and browser.
 
 - `box --blocked` lists the blocked hosts, newest first: how often, by which profile, in which folder and why. On a terminal it is a screen where one key allows the host (`a`), every name under its domain such as `*.example.com` (`w`), or the whole group it belongs to such as npm (`g`; the screen says first what the whole group reaches). Tab chooses where: in the folder it was blocked in, or in the profile that asked. `m` mutes a host: it stays blocked and is no longer reported. `u` undoes the last change made on the screen. Piped, or with `--no-tui`, the same list is a table, followed by the muted hosts.
 - `w` never offers a domain where anyone can get a name: not `*.co.uk`, and not hosts of other people's sites such as `*.github.io` or `*.s3.amazonaws.com` (box uses the Public Suffix List). Such a wildcard can still be typed under Custom, except a registry's own such as `*.co.uk`, and box says what it reaches.
@@ -127,7 +174,7 @@ groups = ["company", "npm"]
 hosts  = ["api.stripe.com"]         # allowed from the blocked list: public addresses only
 ```
 
-A setting on `~/code` reaches every project below it. These settings are kept here and not in the project, because a boxed program can write the project and would otherwise allow itself more. A folder is known by its path, so a project that moves needs its entry moved too.
+A setting on `~/code` reaches every project below it. Removing the same entry in a child folder leaves the parent rule in effect. `--disallow` reports the remaining folder source, including matching groups and wildcards. These settings are kept here and not in the project, because a boxed program can write the project and would otherwise allow itself more. A folder is known by its path, so a project that moves needs its entry moved too.
 
 `box --dry-run` shows the whole list a run would get and where each part comes from. A mistake in either file stops restricted runs, with a message naming the file; other runs don't read them.
 
@@ -153,8 +200,14 @@ box's screens follow the terminal's background: each asks the terminal for it an
 make test          # quick unit tests, run anywhere (macOS included)
 make test-linux    # every test, uncached; on Linux/WSL that includes the end-to-end tests with real bwrap
 make vet
+make test-wsl      # WSL2 with Windows interop, writes bin/wsl2-check.log
+make checksums     # cross-compile both Linux binaries and create bin/SHA256SUMS
 ./scripts/m6-check.sh   # 10 quick checks against real bwrap (Linux/WSL)
 ```
+
+The Linux suite uses local HTTP and HTTPS servers. Set `BOX_E2E_INTERNET=1` for the optional public internet checks. Set `BOX_E2E_REQUIRED=1` to fail if bubblewrap, curl, Python 3 or pseudo-terminals are unavailable. To exercise an existing executable, set `BOX_E2E_BINARY` to its absolute path.
+
+CI tests the release build on each native architecture, then packages both binaries and `SHA256SUMS` together in a `box-<commit>` artifact. Before publishing a release, follow the [WSL2 runbook](docs/m6-runbook.md) on that commit. Publishing a GitHub release triggers the same tests and attaches the verified binaries and checksums to that release. Pushes and pull requests only produce CI artifacts.
 
 Real-program checks (Kiro CLI, Kiro Crew, Node, Burrito) are in [docs/m6-runbook.md](docs/m6-runbook.md); the restricted network's design is in [docs/v2-network-design.md](docs/v2-network-design.md).
 
